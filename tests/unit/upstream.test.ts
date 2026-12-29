@@ -1852,3 +1852,172 @@ describe("UpstreamClient cleanup", () => {
     expect((await iterator.next()).done).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Upstream /models relay
+// ---------------------------------------------------------------------------
+
+function modelListBody(ids: string[]): FakeBody {
+  return new FakeBody([
+    JSON.stringify({
+      object: "list",
+      data: ids.map((id) => ({ id, object: "model", created: 1, owned_by: "test" })),
+    }),
+  ]);
+}
+
+describe("UpstreamClient listModels", () => {
+  it("GETs each unique upstream /models with its own auth, merges and de-duplicates ids in config order", async () => {
+    const a = makeChannel("a", "https://a.test/v1", { apiKey: "sk-a", extraHeaders: { "X-Test": "a" } });
+    const b = makeChannel("b", "https://b.test/v1", { apiKey: "sk-b" });
+    const duplicateA = makeChannel("a-copy", "https://a.test/v1", {
+      apiKey: "sk-a",
+      extraHeaders: { "X-Test": "a" },
+    });
+    const bad = makeChannel("bad", "https://bad.test/v1", { apiKey: "sk-bad" });
+    const bodies: FakeBody[] = [];
+    const calls: Array<{ url: string; options: UpstreamRequestOptions }> = [];
+    const client = createClient(makeConfig(a, b, duplicateA, bad), {
+      request: async (url, options) => {
+        calls.push({ url, options });
+        if (url === "https://a.test/v1/models") {
+          const body = modelListBody(["shared", "alpha"]);
+          bodies.push(body);
+          return fakeResponse(body);
+        }
+        if (url === "https://b.test/v1/models") {
+          const body = modelListBody(["shared", "beta"]);
+          bodies.push(body);
+          return fakeResponse(body);
+        }
+        const body = new FakeBody(["upstream unavailable"]);
+        bodies.push(body);
+        return fakeResponse(body, 503);
+      },
+    });
+
+    const result = await client.listModels();
+
+    expect(result.object).toBe("list");
+    expect((result.data as Array<{ id: string }>).map((model) => model.id)).toEqual([
+      "shared",
+      "alpha",
+      "beta",
+    ]);
+    expect(calls).toHaveLength(3);
+    expect(calls.map((call) => call.url).sort()).toEqual([
+      "https://a.test/v1/models",
+      "https://b.test/v1/models",
+      "https://bad.test/v1/models",
+    ]);
+    for (const call of calls) {
+      expect(call.options.method).toBe("GET");
+      expect(call.options.body).toBeUndefined();
+      expect(call.options.headers.Accept).toBe("application/json");
+      expect(call.options.headers["Content-Type"]).toBeUndefined();
+    }
+    const callA = calls.find((call) => call.url === "https://a.test/v1/models")!;
+    expect(callA.options.headers.Authorization).toBe("Bearer sk-a");
+    expect(callA.options.headers["X-Test"]).toBe("a");
+    const callB = calls.find((call) => call.url === "https://b.test/v1/models")!;
+    expect(callB.options.headers.Authorization).toBe("Bearer sk-b");
+    expect(bodies.every((body) => body.destroyed)).toBe(true);
+  });
+
+  it("uses the reloaded channels for listModels after updateConfig", async () => {
+    const oldChannel = makeChannel("old", "https://old.test/v1", { apiKey: "sk-old" });
+    const newChannel = makeChannel("new", "https://new.test/v1", { apiKey: "sk-new" });
+    const calls: Array<{ url: string; auth: string | undefined }> = [];
+    const client = createClient(makeConfig(oldChannel), {
+      request: async (url, options) => {
+        calls.push({ url, auth: options.headers.Authorization });
+        return fakeResponse(modelListBody([url.includes("old.test") ? "old-model" : "new-model"]));
+      },
+    });
+
+    const first = await client.listModels();
+    expect((first.data as Array<{ id: string }>).map((model) => model.id)).toEqual(["old-model"]);
+
+    client.updateConfig(makeConfig(newChannel));
+    const second = await client.listModels();
+    expect((second.data as Array<{ id: string }>).map((model) => model.id)).toEqual(["new-model"]);
+    expect(calls).toEqual([
+      { url: "https://old.test/v1/models", auth: "Bearer sk-old" },
+      { url: "https://new.test/v1/models", auth: "Bearer sk-new" },
+    ]);
+  });
+
+  it("maps all-rate-limited, all-timeout and all-auth failures to GatewayError envelopes", async () => {
+    const primary = makeChannel("primary", "https://primary.test/v1");
+    const rateLimited = createClient(makeConfig(primary), {
+      request: async () => fakeResponse(new FakeBody([]), 429),
+    });
+    const rateError = (await captureError(rateLimited.listModels())) as UpstreamError;
+    expect(rateError).toBeInstanceOf(UpstreamError);
+    expect({ status: rateError.statusCode, code: rateError.code }).toEqual({
+      status: 429,
+      code: "rate_limit_exceeded",
+    });
+
+    const timedOut = createClient(makeConfig(primary), {
+      request: async () => {
+        const error = new Error("connect timeout");
+        error.name = "ConnectTimeoutError";
+        throw error;
+      },
+    });
+    const timeoutError = (await captureError(timedOut.listModels())) as UpstreamError;
+    expect({ status: timeoutError.statusCode, code: timeoutError.code }).toEqual({
+      status: 504,
+      code: "upstream_timeout",
+    });
+
+    const unauthorized = createClient(makeConfig(primary), {
+      request: async () => fakeResponse(new FakeBody([]), 401),
+    });
+    const authError = (await captureError(unauthorized.listModels())) as UpstreamError;
+    expect({ status: authError.statusCode, code: authError.code }).toEqual({
+      status: 502,
+      code: "upstream_auth_error",
+    });
+  });
+
+  it("maps invalid /models responses and mixed failures to upstream_unavailable without leaking bodies", async () => {
+    const primary = makeChannel("primary", "https://primary.test/v1");
+    const client = createClient(makeConfig(primary), {
+      request: async () =>
+        fakeResponse(
+          new FakeBody([JSON.stringify({ models: [], secret: "raw-upstream-body-marker" })]),
+        ),
+    });
+    const error = (await captureError(client.listModels())) as UpstreamError;
+    expect(error).toBeInstanceOf(UpstreamError);
+    expect({ status: error.statusCode, code: error.code }).toEqual({
+      status: 502,
+      code: "upstream_unavailable",
+    });
+    expect(error.message).not.toContain("raw-upstream-body-marker");
+  });
+
+  it("rejects with 503 when no enabled channel exists or the client is closed", async () => {
+    const disabled = makeChannel("disabled", "https://disabled.test/v1", { enabled: false });
+    const noChannel = createClient(makeConfig(disabled), {
+      request: async () => fakeResponse(modelListBody(["never"])),
+    });
+    const noChannelError = (await captureError(noChannel.listModels())) as UpstreamError;
+    expect({ status: noChannelError.statusCode, code: noChannelError.code }).toEqual({
+      status: 503,
+      code: "no_channel_available",
+    });
+
+    const client = createClient(makeConfig(makeChannel("primary", "https://primary.test/v1")), {
+      request: async () => fakeResponse(modelListBody(["never"])),
+    });
+    await client.close();
+    const closedError = (await captureError(client.listModels())) as UpstreamError;
+    expect({ status: closedError.statusCode, code: closedError.code }).toEqual({
+      status: 503,
+      code: "upstream_unavailable",
+    });
+  });
+});

@@ -606,6 +606,18 @@ async function handleRequest(
   if (req.method === "GET") {
     if (pathname === "/healthz" || pathname === "/health") {
       sendJson(res, 200, { status: "ok" });
+    } else if (pathname === "/v1/models" || pathname === "/models") {
+      sendJson(res, 200, {
+        object: "list",
+        data: [
+          {
+            id: UPSTREAM_MODEL,
+            object: "model",
+            created: 1700000000,
+            owned_by: "mock-upstream",
+          },
+        ],
+      });
     } else {
       sendJson(res, 404, {
         error: { message: "not found", type: "invalid_request_error" },

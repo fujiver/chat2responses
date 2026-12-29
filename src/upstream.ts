@@ -16,6 +16,7 @@ import type { ChatChunk, RequestPlan, ToolCallDelta } from "./protocol/types.js"
 import { Router } from "./router.js";
 
 const MAX_ERROR_MESSAGE_LEN = 300;
+const MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024;
 const SSE_FIELDS = new Set(["data", "event", "id", "retry"]);
 
 // ---------------------------------------------------------------------------
@@ -23,9 +24,9 @@ const SSE_FIELDS = new Set(["data", "event", "id", "retry"]);
 // ---------------------------------------------------------------------------
 
 export interface UpstreamRequestOptions {
-  method: "POST";
+  method: "GET" | "POST";
   headers: Record<string, string>;
-  body: string;
+  body?: string;
   dispatcher: Dispatcher;
   signal: AbortSignal;
   headersTimeout: number;
@@ -70,7 +71,7 @@ const defaultRequest: UpstreamRequestFn = async (url, options) => {
   const response = await undiciRequest(url, {
     method: options.method,
     headers: options.headers,
-    body: options.body,
+    ...(options.body !== undefined ? { body: options.body } : {}),
     dispatcher: options.dispatcher,
     signal: options.signal,
     headersTimeout: options.headersTimeout,
@@ -151,6 +152,22 @@ function buildHeaders(channel: ChannelConfig): Record<string, string> {
   return Object.fromEntries([...headers.values()]);
 }
 
+/** Headers for `GET {baseUrl}/models`: same extra/auth headers, JSON accept. */
+function buildModelListHeaders(channel: ChannelConfig): Record<string, string> {
+  const headers = new Map<string, [string, string]>();
+  for (const [name, value] of Object.entries(channel.extraHeaders)) {
+    headers.set(name.toLowerCase(), [name, value]);
+  }
+  if (channel.apiKey) {
+    headers.set(channel.authHeader.toLowerCase(), [
+      channel.authHeader,
+      `${channel.authPrefix}${channel.apiKey}`,
+    ]);
+  }
+  headers.set("accept", ["Accept", "application/json"]);
+  return Object.fromEntries([...headers.values()]);
+}
+
 /** Build the outgoing body without mutating the plan or channel config. */
 function buildBody(channel: ChannelConfig, plan: RequestPlan): Record<string, unknown> {
   // Start from extra_body, then the protocol payload, then controlled fields.
@@ -179,6 +196,38 @@ function serializeBody(body: Record<string, unknown>): string {
 
 function upstreamUrl(channel: ChannelConfig): string {
   return `${channel.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+}
+
+function modelListUrl(channel: ChannelConfig): string {
+  return `${channel.baseUrl.replace(/\/+$/, "")}/models`;
+}
+
+/**
+ * Enabled channels that should be queried for `GET /v1/models`, de-duplicated
+ * by upstream endpoint and credentials while preserving config order.
+ */
+function uniqueModelListChannels(config: AppConfig): ChannelConfig[] {
+  const seen = new Set<string>();
+  const channels: ChannelConfig[] = [];
+  for (const model of config.models) {
+    for (const channel of model.channels) {
+      if (!channel.enabled) continue;
+      const extraHeaders = Object.keys(channel.extraHeaders)
+        .sort()
+        .map((name) => [name, channel.extraHeaders[name]]);
+      const key = JSON.stringify([
+        channel.baseUrl,
+        channel.apiKey,
+        channel.authHeader,
+        channel.authPrefix,
+        extraHeaders,
+      ]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      channels.push(channel);
+    }
+  }
+  return channels;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +328,50 @@ function allChannelsFailed(model: string, failures: RetryableFailure[]): Upstrea
       retryable: false,
     },
   );
+}
+
+function allModelListsFailed(failures: RetryableFailure[]): UpstreamError {
+  const detail = failures.map((failure) => `${failure.channelId}: ${failure.summary}`).join("; ");
+  if (failures.length > 0 && failures.every((failure) => failure.cause === "timeout")) {
+    return new UpstreamError(`All upstream channels timed out while listing models: ${detail}.`, {
+      statusCode: 504,
+      code: "upstream_timeout",
+      errorType: "server_error",
+      retryable: false,
+    });
+  }
+  if (
+    failures.length > 0 &&
+    failures.every((failure) => failure.cause === "http" && failure.upstreamStatus === 429)
+  ) {
+    return new UpstreamError(`All upstream channels were rate limited while listing models: ${detail}.`, {
+      statusCode: 429,
+      code: "rate_limit_exceeded",
+      errorType: "server_error",
+      retryable: false,
+    });
+  }
+  if (
+    failures.length > 0 &&
+    failures.every(
+      (failure) =>
+        failure.cause === "http" &&
+        (failure.upstreamStatus === 401 || failure.upstreamStatus === 403),
+    )
+  ) {
+    return new UpstreamError(`Upstream authentication failed while listing models: ${detail}.`, {
+      statusCode: 502,
+      code: "upstream_auth_error",
+      errorType: "server_error",
+      retryable: false,
+    });
+  }
+  return new UpstreamError(`All upstream channels failed to list models: ${detail}.`, {
+    statusCode: 502,
+    code: "upstream_unavailable",
+    errorType: "server_error",
+    retryable: false,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1043,7 @@ class OpenedStreamImpl implements OpenedStream {
 // ---------------------------------------------------------------------------
 
 export class UpstreamClient {
+  private config: AppConfig;
   private router: Router;
   private readonly requestFn: UpstreamRequestFn;
   private readonly injectedDispatcher: Dispatcher | undefined;
@@ -961,6 +1055,7 @@ export class UpstreamClient {
   private closed = false;
 
   constructor(config: AppConfig, options: UpstreamClientOptions = {}) {
+    this.config = config;
     this.router = options.router ?? new Router(config);
     this.requestFn = options.request ?? defaultRequest;
     this.injectedDispatcher = options.dispatcher;
@@ -974,7 +1069,73 @@ export class UpstreamClient {
    * repeated reloads do not leak resources.
    */
   updateConfig(config: AppConfig): void {
+    this.config = config;
     this.router = new Router(config);
+  }
+
+  /**
+   * Relay the upstream OpenAI-compatible `GET {baseUrl}/models` endpoint.
+   *
+   * Every enabled channel (de-duplicated by endpoint + credentials) is queried
+   * in parallel with its own auth headers and timeouts. Successful `data`
+   * arrays are merged in config order and de-duplicated by model id; a failing
+   * channel is skipped as long as another succeeds. If none succeed, a
+   * GatewayError envelope is thrown (429/504/502) instead of leaking upstream
+   * response bodies.
+   */
+  async listModels(): Promise<Record<string, unknown>> {
+    if (this.closed) {
+      throw new UpstreamError("Upstream client is closed.", {
+        statusCode: 503,
+        code: "upstream_unavailable",
+        errorType: "server_error",
+        retryable: false,
+      });
+    }
+    const channels = uniqueModelListChannels(this.config);
+    if (channels.length === 0) {
+      throw new UpstreamError("No enabled upstream channel is available to list models.", {
+        statusCode: 503,
+        code: "no_channel_available",
+        errorType: "server_error",
+        retryable: false,
+      });
+    }
+
+    const results = await Promise.all(
+      channels.map(async (channel) => {
+        try {
+          return { ok: true as const, data: await this.fetchModelList(channel) };
+        } catch (cause) {
+          const failure =
+            cause instanceof RetryableFailure
+              ? cause
+              : new RetryableFailure("connection", channel.id, null, errorName(cause));
+          return { ok: false as const, failure };
+        }
+      }),
+    );
+
+    const failures: RetryableFailure[] = [];
+    const seen = new Set<string>();
+    const data: unknown[] = [];
+    let succeeded = 0;
+    for (const result of results) {
+      if (!result.ok) {
+        failures.push(result.failure);
+        continue;
+      }
+      succeeded += 1;
+      for (const entry of result.data) {
+        if (isRecord(entry) && typeof entry.id === "string" && entry.id.length > 0) {
+          if (seen.has(entry.id)) continue;
+          seen.add(entry.id);
+        }
+        data.push(entry);
+      }
+    }
+    if (succeeded === 0) throw allModelListsFailed(failures);
+    return { object: "list", data };
   }
 
   /** Try candidate channels until one yields a visible chunk. */
@@ -1054,6 +1215,119 @@ export class UpstreamClient {
       );
     })();
     return this.closePromise;
+  }
+
+  /** One GET {baseUrl}/models attempt. Throws RetryableFailure on any failure. */
+  private async fetchModelList(channel: ChannelConfig): Promise<unknown[]> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs = Math.max(1, channel.firstByteTimeoutSec * 1000);
+    const timeoutFailure = (): RetryableFailure =>
+      new RetryableFailure(
+        "timeout",
+        channel.id,
+        null,
+        `timed out after ${formatSeconds(channel.firstByteTimeoutSec)}s`,
+      );
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        // The failure is surfaced by the request/body read below.
+      }
+    }, timeoutMs);
+
+    let response: UpstreamResponseLike | undefined;
+    let agent: Agent | undefined;
+    try {
+      let dispatcher: Dispatcher;
+      if (this.injectedDispatcher !== undefined) {
+        dispatcher = this.injectedDispatcher;
+      } else {
+        const connectTimeoutMs = Math.max(1, Math.round(channel.connectTimeoutSec * 1000));
+        agent = new Agent({
+          connectTimeout: connectTimeoutMs,
+          headersTimeout: 0,
+          bodyTimeout: 0,
+        });
+        this.liveAgents.add(agent);
+        dispatcher = agent;
+      }
+
+      try {
+        response = await this.requestFn(modelListUrl(channel), {
+          method: "GET",
+          headers: buildModelListHeaders(channel),
+          dispatcher,
+          signal: controller.signal,
+          headersTimeout: 0,
+          bodyTimeout: 0,
+        });
+      } catch (cause) {
+        if (timedOut || isTimeoutError(cause)) throw timeoutFailure();
+        throw new RetryableFailure("connection", channel.id, null, errorName(cause));
+      }
+
+      if (timedOut) throw timeoutFailure();
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw new RetryableFailure("http", channel.id, response.statusCode, `HTTP ${response.statusCode}`);
+      }
+
+      const body = response.body;
+      if (typeof body.on === "function") {
+        body.on("error", () => {
+          // The async iterator below reports read failures separately.
+        });
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        for await (const chunk of body) {
+          const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
+          total += buffer.length;
+          if (total > MAX_MODELS_RESPONSE_BYTES) {
+            throw new RetryableFailure("upstream", channel.id, response.statusCode, "models response too large");
+          }
+          chunks.push(buffer);
+          if (timedOut) throw timeoutFailure();
+        }
+      } catch (cause) {
+        if (cause instanceof RetryableFailure) throw cause;
+        if (timedOut || isTimeoutError(cause)) throw timeoutFailure();
+        throw new RetryableFailure("connection", channel.id, response.statusCode, errorName(cause));
+      }
+      if (timedOut) throw timeoutFailure();
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        throw new RetryableFailure("upstream", channel.id, response.statusCode, "invalid models JSON");
+      }
+      if (!isRecord(parsed) || !Array.isArray(parsed.data)) {
+        throw new RetryableFailure("upstream", channel.id, response.statusCode, "invalid models response");
+      }
+      return parsed.data;
+    } finally {
+      clearTimeout(timer);
+      try {
+        response?.body.destroy?.();
+      } catch {
+        // Ignore cleanup failures.
+      }
+      if (agent !== undefined) {
+        this.liveAgents.delete(agent);
+        if (!agent.destroyed) {
+          try {
+            await agent.destroy();
+          } catch {
+            // Ignore cleanup failures.
+          }
+        }
+      }
+    }
   }
 
   private async openChannel(

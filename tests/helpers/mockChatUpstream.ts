@@ -307,6 +307,8 @@ export class MockUpstream {
   scenario: Scenario;
   requests: RecordedRequest[] = [];
   errors: string[] = [];
+  /** Model ids returned by the mock's `GET /v1/models` endpoint. */
+  upstreamModels: string[] = ["mock-upstream-model"];
 
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
@@ -473,6 +475,20 @@ export class MockUpstream {
         const normalized = path.replace(/\/+$/, "");
         if (normalized === "/healthz" || normalized === "/health") {
           await this.sendReply(jsonReply(200, { status: "ok" }), record, res);
+        } else if (normalized === "/v1/models" || normalized === "/models") {
+          await this.sendReply(
+            jsonReply(200, {
+              object: "list",
+              data: this.upstreamModels.map((id) => ({
+                id,
+                object: "model",
+                created: 1700000000,
+                owned_by: "mock-upstream",
+              })),
+            }),
+            record,
+            res,
+          );
         } else {
           await this.sendReply(errorReply(404, "not found", { errorType: "invalid_request_error" }), record, res);
         }

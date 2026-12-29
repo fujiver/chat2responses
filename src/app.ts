@@ -61,6 +61,11 @@ export interface UpstreamLike {
   close(): Promise<void>;
   /** Optional hot-reload hook: adopt a newly loaded config for future requests. */
   updateConfig?(config: AppConfig): void;
+  /**
+   * Relay upstream `GET {baseUrl}/models`. When omitted (e.g. simple test
+   * fakes), `/v1/models` falls back to the configured downstream model names.
+   */
+  listModels?(): Promise<Record<string, unknown>>;
 }
 
 export interface CreateAppOptions {
@@ -573,15 +578,20 @@ export function createApp(
 
   app.get("/healthz", async () => ({ status: "ok" }));
 
-  app.get("/v1/models", async () => ({
-    object: "list",
-    data: state.config.models.map((model) => ({
-      id: model.name,
-      object: "model",
-      created: 0,
-      owned_by: "chat2responses",
-    })),
-  }));
+  app.get("/v1/models", async () => {
+    if (typeof upstream.listModels === "function") {
+      return upstream.listModels();
+    }
+    return {
+      object: "list",
+      data: state.config.models.map((model) => ({
+        id: model.name,
+        object: "model",
+        created: 0,
+        owned_by: "chat2responses",
+      })),
+    };
+  });
 
   app.post(
     "/v1/responses",

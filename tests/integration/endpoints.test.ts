@@ -27,6 +27,7 @@ describe("health, /v1/models, auth-free requests and request validation", () => 
 
   it("models needs no Authorization and ignores client-supplied credentials", async () => {
     const mock = await startMockUpstream();
+    mock.upstreamModels = ["upstream-alpha", "upstream-beta"];
     const gw = await startGateway({ channels: [makeChannel(mock.baseUrl)] });
 
     const authorizationHeaders: Array<string | undefined> = [
@@ -44,14 +45,17 @@ describe("health, /v1/models, auth-free requests and request validation", () => 
         authorization === undefined ? {} : { Authorization: authorization };
       const response = await gw.get("/v1/models", { headers });
       expect(response.status).toBe(200);
-      expect(response.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
+      expect(response.json().data.map((model: any) => model.id)).toEqual(mock.upstreamModels);
     }
 
-    expect(mock.snapshot()).toEqual([]);
+    const upstreamCalls = mock.snapshot();
+    expect(upstreamCalls).toHaveLength(authorizationHeaders.length);
+    expect(upstreamCalls.every((call) => call.method === "GET" && call.path === "/v1/models")).toBe(true);
   });
 
   it("models ignores legacy server.api_keys credentials", async () => {
     const mock = await startMockUpstream();
+    mock.upstreamModels = ["legacy-upstream-model"];
     const gw = await startGateway({
       channels: [makeChannel(mock.baseUrl)],
       apiKey: "legacy-gateway-key",
@@ -62,29 +66,39 @@ describe("health, /v1/models, auth-free requests and request validation", () => 
     });
 
     expect(response.status).toBe(200);
-    expect(response.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
+    expect(response.json().data.map((model: any) => model.id)).toEqual(["legacy-upstream-model"]);
   });
 
-  it("models lists configured models in order", async () => {
-    const mock = await startMockUpstream();
+  it("models relays and merges upstream /models lists in config order", async () => {
+    const mockA = await startMockUpstream();
+    const mockB = await startMockUpstream();
+    mockA.upstreamModels = ["shared-model", "alpha-model"];
+    mockB.upstreamModels = ["shared-model", "beta-model"];
     const gw = await startGateway({
       models: [
-        { name: "gpt-5.1-codex-mini", channels: [makeChannel(mock.baseUrl, { id: "c" })] },
-        { name: "second-model", channels: [makeChannel(mock.baseUrl, { id: "c", upstream_model: null })] },
+        { name: "gpt-5.1-codex-mini", channels: [makeChannel(mockA.baseUrl, { id: "c-a" })] },
+        { name: "second-model", channels: [makeChannel(mockB.baseUrl, { id: "c-b", upstream_model: null })] },
       ],
     });
 
     const response = await gw.get("/v1/models", { headers: Gateway.auth() });
 
     expect(response.status).toBe(200);
-    expect(response.json()).toEqual({
-      object: "list",
-      data: [
-        { id: "gpt-5.1-codex-mini", object: "model", created: 0, owned_by: "chat2responses" },
-        { id: "second-model", object: "model", created: 0, owned_by: "chat2responses" },
-      ],
-    });
-    expect(mock.snapshot()).toEqual([]);
+    const payload = response.json();
+    expect(payload.object).toBe("list");
+    expect(payload.data.map((model: any) => model.id)).toEqual([
+      "shared-model",
+      "alpha-model",
+      "beta-model",
+    ]);
+    for (const [mock, secret] of [
+      [mockA, "sk-upstream-primary"],
+      [mockB, "sk-upstream-primary"],
+    ] as const) {
+      const call = mock.snapshot().find((item) => item.method === "GET" && item.path === "/v1/models");
+      expect(call).toBeDefined();
+      expect(call!.header("authorization")).toBe(`Bearer ${secret}`);
+    }
   });
 
   it("responses needs no Authorization and ignores client-supplied credentials", async () => {

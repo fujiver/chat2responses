@@ -288,14 +288,14 @@ docker compose up -d --no-build
    ```
 
    预期：`gateway` 状态 `healthy`，`/healthz` 返回 `{"status":"ok"}`；日志显示进程监听 `server.host:server.port`（来自 YAML），无配置错误。
-5. **模型列表（无需鉴权，Authorization 会被忽略）**：
+5. **模型列表转接（无需鉴权，Authorization 会被忽略）**：`/v1/models` 会请求每个启用渠道的 `{base_url}/models` 并合并去重，因此这里看到的是**上游模型列表**。
 
    ```bash
    curl -i http://127.0.0.1:18080/v1/models
    curl -i -H "Authorization: Bearer anything" http://127.0.0.1:18080/v1/models
    ```
 
-   两个请求都应返回 200；`/v1/models` 中的数据应与 YAML 中 `models[].name` 顺序一致。网关不校验下游凭据，不会返回 401。
+   两个请求都应返回 200；`data` 是上游 `/models` 的合并结果（按 YAML 渠道顺序、按 id 去重），其中的 id 是上游模型名，不一定等于 YAML 的下游 `models[].name`；调用 `/v1/responses` 仍需使用配置的 `models[].name`。网关不校验下游凭据，不会返回 401。
 6. **转发功能**（需把 YAML 的上游指向真实可用的 Chat SSE 上游或测试用 mock 上游）：
 
    ```bash
@@ -332,8 +332,9 @@ docker compose up -d --no-build
 - `docker compose config` 通过；`docker compose build` 成功构建 `chat2responses:local`；镜像以用户 `app`（uid 10001）运行，runtime 镜像仅含生产依赖、`dist/`、`node_modules/` 与 `package.json`，不含 `config.yaml`。
 - 下游免鉴权版本验证时，宿主机 `18080` 被一个仍在运行的旧版 `node dist/index.js` 进程占用（非本次启动，未终止），因此用临时 Compose override 将宿主端口发布为 `28080`（容器内仍监听 18080，本文件默认仍为 `18080:18080`）；容器以只读挂载 `./config` 运行并达到 `healthy`，`GET http://127.0.0.1:28080/healthz` 返回 `{"status":"ok"}`。
 - 免鉴权检查：对容器网关 `GET /v1/models` 不带 Authorization、错误 Bearer、Basic、空 Bearer、任意 Bearer 均返回 200；`POST /v1/responses` 不带 Authorization 与带错误 Bearer 均返回 200（非流式输出 `E2E_TEXT_OK`）。
-- 在真实 Codex CLI 0.180.0-alpha.5.1 下，用外部网关模式经 `http://127.0.0.1:28080` 的容器网关（未传 `--gateway-api-key`，YAML 无 api_keys，Codex 仍发送占位 Authorization）跑通 `text`、`function_tool`、`namespace_tool`、`mixed`，并以 `deepseek-flash` + `--model-catalog` 跑通 `custom_tool`（最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。随后不重启容器修改挂载 YAML 新增 `reloaded-model`，约 1 秒内无 Authorization 的 `GET /v1/models` 列出 3 个模型，日志出现 `config.reload ok generation=2 models=3 channels=3`。
+- 在真实 Codex CLI 0.180.0-alpha.5.1 下，用外部网关模式经 `http://127.0.0.1:28080` 的容器网关（未传 `--gateway-api-key`，YAML 无 api_keys，Codex 仍发送占位 Authorization）跑通 `text`、`function_tool`、`namespace_tool`、`mixed`，并以 `deepseek-flash` + `--model-catalog` 跑通 `custom_tool`（最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。随后不重启容器修改挂载 YAML 新增 `reloaded-model`，日志出现 `config.reload ok generation=2 models=3 channels=3`（该次热重载验证时 `/v1/models` 仍为静态列表构建）。
 - 容器日志扫描未出现占位 Authorization 值、上游渠道 key 或 `Authorization` 头。
+- `/v1/models` 改接上游后的复核：`tests/unit` + `tests/integration` 共 569 项通过；真实 Codex 5 个 E2E 场景通过；用当前真实配置上游经临时端口 28090 的网关闭环请求无 Authorization 的 `/v1/models` 返回 200 与 30 个上游模型 id（含 `DeepSeek-V4.1-Flash`）。运行在宿主机 18080 上的旧进程需重启以加载该构建。
 - 本机 Docker Hub 直连受限且默认镜像站 `docker.aityp.com` 返回 401；验证时从可用镜像站拉取 `node:24-slim` 并打标准标签完成本地构建。Dockerfile 未写死私有镜像，目标环境可直接使用官方源、镜像站或第 7 节的内网/离线方案。
 
 ## 10. 排障清单
@@ -352,7 +353,8 @@ docker compose up -d --no-build
 | `npm run build` 失败 | TypeScript 报错；devDependencies 被省略（例如只执行了 `npm ci --omit=dev`）；缺少 `tsconfig*.json` | 在完整依赖环境下重新 `npm ci` 后再 `npm run build`；Docker 构建阶段已安装 devDependencies，查看构建日志中的具体编译错误 |
 | Docker 构建拉取基础镜像失败 | 无法访问 Docker Hub / 内网镜像仓库未配置 | 配置 registry mirror，或预拉取/导入 `node:24-slim` 并打同名 tag（见第 7 节） |
 | 携带任意/错误 `Authorization` 仍返回 200，或未携带 `Authorization` 也能调用 | 设计如此：下游免鉴权，Authorization 头与旧 `server.api_keys` 一律忽略、不校验 | 无需配置下游 key（旧配置里的 `api_keys` 可删除）；如需访问控制，请在反向代理/API 网关/VPN/网络层实现，并限制 18080 的暴露面 |
-| `404 model_not_found` | 请求的 `model` 不是任何 `models[].name`（大小写/空格/拼写）；新模型保存后尚未被热重载（约 1 秒内）或配置无效仍保留旧模型列表 | 核对 YAML 与网关日志中的热重载错误；等待后再试；用 `GET /v1/models` 核对当前可用模型名 |
+| `404 model_not_found` | 请求的 `model` 不是任何 `models[].name`（大小写/空格/拼写）；注意 `GET /v1/models` 返回的是上游模型 id，不能直接当作网关路由名；新模型保存后尚未被热重载或配置无效仍保留旧配置 | 核对 YAML 中 `models[].name` 与 Codex `model`；等待约 1 秒后再试；查看网关日志中的热重载错误；不要把上游 `/models` 返回的名字当成可路由名 |
+| `GET /v1/models` 返回 429/502/503/504 错误 envelope | `/v1/models` 需要上游提供 `GET {base_url}/models`；全部启用渠道均失败（上游不支持该端点返回 404、上游 401/403、超时、限流或返回非 OpenAI 列表格式）时不会回退静态列表 | 从容器内测试上游 `{base_url}/models` 与渠道鉴权；查看错误消息中的渠道 id/HTTP 状态摘要；修正上游端点或配置后保存即可热重载（模型列表不缓存） |
 | 其他 `404`（`/v1/responses/compact`、`GET /v1/responses/{id}` 等） | 这些端点/语义未实现；或客户端 `base_url` 少了 `/v1` 导致打错路径 | 属于已知边界；核对 `base_url` 必须带 `/v1` |
 | `400 invalid_json` / `400 invalid_request` | 请求体不是合法 JSON；非对象请求体；请求转换不合法（不支持 input item/content part/tool 类型、`previous_response_id`/`conversation` 非空、`background: true`、重复工具、`tool_choice` 指向未知或被丢弃工具等） | 看错误 JSON 的 `code`/`param`/`message`；减少不支持的输入或内置工具 |
 | `400 upstream_bad_request` / `upstream_rejected` | 上游返回 400（或其它不可转移 4xx）：常见于上游不支持 `stream_options.include_usage`、`max_tokens`/`max_completion_tokens` 字段选择错误、推理字段名不符，或期望的供应商参数未提供 | 依次调整渠道 `include_usage`（false）、`max_tokens_field`、`reasoning_field`，用 `extra_body`/`extra_headers` 补供应商特性（不可覆盖协议受控字段） |

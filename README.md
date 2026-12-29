@@ -7,6 +7,7 @@
 ## 特性
 
 - **协议转换**：Responses ↔ Chat 请求/响应双向转换，覆盖文本、推理摘要、`function` / `custom` / `namespace` 工具调用、并行工具调用、工具结果回传、`tool_choice`、`max_output_tokens`、`temperature` / `top_p`、`text.format`（`json_object` / `json_schema`）。
+- **模型列表转接**：`GET /v1/models` 会向上游每个启用的渠道请求 `{base_url}/models`（沿用各自 `api_key`/鉴权头/超时），按配置顺序合并 `data` 并按模型 id 去重返回；某个渠道失败会被跳过，全部失败时返回统一错误 envelope。
 - **多渠道路由**：按 `priority` 分级，同优先级内按 `weight` 平滑加权轮询；仅在拿到首个可见增量之前做故障转移（建连失败、超时、HTTP 408/429/5xx、首字前流中断或非法响应）。流开始后的上游错误以 `response.failed` 结束当前响应，不切换渠道。
 - **下游免鉴权**：调用 `/v1/responses`、`/v1/models` 不需要 API Key；不携带 `Authorization` 或携带任意 Bearer / Basic / 任意字符串都一律忽略、不校验。旧 YAML 中的 `server.api_keys` 可保留但不再生效；只有上游渠道使用 `api_key`。
 - **无状态**：不保存响应，不依赖 Redis / Postgres，单容器即可运行；Codex 每轮在 `input` 中携带完整上下文。
@@ -42,7 +43,7 @@ Fastify 网关（src/）
 | `src/protocol/stream.ts` | `ChatChunk` 流 → Responses SSE / 同步响应转换 |
 | `src/protocol/types.ts` | 共享类型与 `ToolRegistry` |
 | `src/router.ts` | 候选渠道与平滑加权轮询 |
-| `src/upstream.ts` | 上游 HTTP/SSE、超时与首字前故障转移 |
+| `src/upstream.ts` | 上游 HTTP/SSE、上游 `/models` 转接、超时与首字前故障转移 |
 | `src/configWatcher.ts` | YAML 轮询监听、去抖与串行重载 |
 
 详细契约见 [docs/contracts.md](docs/contracts.md)。
@@ -116,10 +117,11 @@ curl -s http://127.0.0.1:18080/healthz
 # {"status":"ok"}
 
 curl -s http://127.0.0.1:18080/v1/models
-# {"object":"list","data":[{"id":"gpt-5.1-codex-mini","object":"model","created":0,"owned_by":"chat2responses"}]}
+# 返回上游 {base_url}/models 的模型列表（多个渠道合并去重），例如：
+# {"object":"list","data":[{"id":"DeepSeek-V4.1-Flash","object":"model",...}]}
 ```
 
-网关不校验下游凭据：不携带 `Authorization` 或携带任意值都会正常返回，不会得到 `401`。`/v1/models` 的模型顺序与 YAML 一致。
+网关不校验下游凭据：不携带 `Authorization` 或携带任意值都会正常返回，不会得到 `401`。`/v1/models` 反映上游 `/models` 的结果，其中 id 是上游模型名，不保证与 YAML 中用于调用网关的 `models[].name` 相同；调用 `/v1/responses` 时仍须使用 YAML 的 `models[].name`。
 
 ## YAML 配置要点
 
@@ -130,7 +132,7 @@ curl -s http://127.0.0.1:18080/v1/models
 | `server.host` / `server.port` | 监听地址与端口，默认 `0.0.0.0:18080`；容器内保持 `0.0.0.0` 才能被端口映射访问，缩小暴露面应改 Compose 端口发布地址或加反向代理 |
 | `server.log_level` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL`；映射到 Fastify/pino 日志级别 |
 | `server.api_keys[]`（已废弃） | 下游调用不再鉴权，可省略；为兼容旧配置仍可保留，但加载后会被忽略、不校验请求。示例配置不再包含该字段 |
-| `models[].name` | 下游模型名：Codex 请求里的 `model` 与 `/v1/models` 返回的名字；必须唯一 |
+| `models[].name` | 下游模型名：Codex / `/v1/responses` 请求里的 `model`；必须唯一（`/v1/models` 返回的是上游 `/models` 的模型列表，不是这些名字） |
 | `models[].channels[]` | 该模型的上游渠道；`id` 在模型内唯一，`base_url` 以 `http://` 或 `https://` 开头并带 host（网关自动追加 `/chat/completions`），`api_key` 为空时不发送上游鉴权头 |
 | `upstream_model` | 实际发给上游的模型名；缺省或空串时使用下游模型名 |
 | `priority` / `weight` / `enabled` | `priority` 越小越优先；同 `priority` 内按 `weight`（≥ 1）加权轮询；每个模型至少一个渠道 `enabled` |
@@ -171,13 +173,14 @@ Codex 会向 `base_url` 追加 `/responses`，因此 `base_url` 必须包含 `/v
 | 方法与路径 | 下游鉴权 | 说明 |
 | --- | --- | --- |
 | `POST /v1/responses` | 不需要 | 主端点，请求体为 Responses JSON；`stream` 缺省为 `false`；`stream=true` 返回 `text/event-stream` SSE；携带的 Authorization 会被忽略 |
-| `GET /v1/models` | 不需要 | 按 YAML 顺序返回配置的模型名（`object: "list"`）；携带的 Authorization 会被忽略 |
+| `GET /v1/models` | 不需要 | 转接上游 `GET {base_url}/models`，按 YAML 配置顺序合并并去重返回（`object: "list"`）；携带的 Authorization 会被忽略；上游全部失败时返回 429/502/504 错误 envelope |
 | `GET /healthz` | 不需要 | 存活检查，返回 `{"status":"ok"}` |
 
 网关不校验下游请求的 `Authorization` 或任何客户端 API Key；请求体仍会被解析，非法 JSON 返回 `400`。错误统一为 OpenAI 风格 envelope：`{"error":{"message","type","param","code"}}`；上游错误消息只包含渠道 id、上游状态码等摘要，不返回完整上游响应体，也不泄漏密钥。常见状态码与 `code`：
 
 - `400`：请求或转换不合法（`invalid_json` / `invalid_request` 等），或上游拒绝请求（上游 400 → `upstream_bad_request`；其它不可转移的 4xx → `upstream_rejected`）；
 - `404`：模型未配置（`model_not_found`）、上游模型不存在（`upstream_model_not_found`），或未实现的路径；
+- `/v1/models` 转接失败：上游 `/models` 全部 429 → `429 rate_limit_exceeded`；全部超时 → `504 upstream_timeout`；全部 401/403 → `502 upstream_auth_error`；其它全部失败（含上游不支持 `/models` 的 404、非 JSON/缺少 `data`）→ `502 upstream_unavailable`，错误消息不包含上游响应体；
 - `429`：所有可用候选渠道都因限流（429）失败（`rate_limit_exceeded`）；
 - `502`：上游不可用或候选耗尽（`upstream_unavailable`，如建连/DNS/TLS 失败、上游 408/5xx、首字前流中断或非法响应等）；上游鉴权失败（上游 401/403 → `upstream_auth_error`，不转移）；非流式请求在拿到首字后流内失败（`upstream_stream_error`）；
 - `503`：模型没有可用的启用渠道（`no_channel_available`；配置校验通常已在启动时拦截，运行时作兜底）；
@@ -237,6 +240,7 @@ npx tsx tests/e2e/runCodexE2e.ts --scenario custom_tool --model-catalog <models.
 - **配置热重载范围**：YAML 保存后自动热重载其余配置（models/channels、log_level 等）；`server.host` / `server.port` 不会重绑监听端口（其余字段照常生效），变更需重启容器；`${VAR}` 对应的实际环境变量值变更也需重启/重建进程或容器；旧配置中的 `server.api_keys` 被接受但忽略。
 - **推理内容**：不伪造 `reasoning.encrypted_content`；上游推理字段（按渠道 `reasoning_field` 配置，默认 `reasoning_content`）只转换为 reasoning summary 事件，多轮请求中的 `reasoning` item 被忽略。
 - **上游要求**：上游必须按 OpenAI Chat Completions SSE 返回（`stream=true`）；返回整段 JSON 的上游会被当作首字前失败处理（可转移到下一候选，候选耗尽返回 `502`）。
+- **`/v1/models` 要求**：上游需提供 `GET {base_url}/models`（OpenAI 兼容格式 `{object:"list", data:[{id:...}]}`）才能列出模型；上游列表中的 id 不等于网关可路由的 `models[].name`，模型映射仍以 YAML 为准。没有可用渠道或全部 `/models` 失败时返回错误 envelope，不会回退到静态配置列表。
 - **图片**：仅支持 user 消息中带 `image_url` 的 `input_image`，且取决于上游是否支持视觉。
 - **请求体大小**：Fastify 全局 bodyLimit 已放宽（至少 32 MiB），以容纳 Codex 的大上下文；仍建议客户端避免发送超大请求。
 - 单容器单 worker；更高并发请横向复制独立网关实例（不提供共享状态/限流）。Node 以单进程运行（不启用 cluster），由容器编排负责多实例。

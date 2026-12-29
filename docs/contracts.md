@@ -130,6 +130,7 @@ export interface OpenedStream {
 export class UpstreamClient {
   constructor(config: AppConfig, options?: UpstreamClientOptions);
   open(plan: RequestPlan): Promise<OpenedStream>;
+  listModels(): Promise<Record<string, unknown>>; // 转接各启用上游的 GET {baseUrl}/models
   updateConfig(config: AppConfig): void; // 热重载：原子替换配置与 Router，供后续新请求使用
   close(): Promise<void>;
 }
@@ -146,6 +147,7 @@ export class UpstreamClient {
 - 错误映射：首字前不可转移：上游 400 → `GatewayError(400, code:"upstream_bad_request", errorType:"invalid_request_error")`；401/403 → `UpstreamError(502, code:"upstream_auth_error")`；404 → `UpstreamError(404, code:"upstream_model_not_found", errorType:"invalid_request_error")`；其它 4xx → `GatewayError(400, code:"upstream_rejected", errorType:"invalid_request_error")`。候选耗尽：纯 429 → `UpstreamError(429, code:"rate_limit_exceeded")`；纯超时 → 504 `upstream_timeout`；其余 → 502 `upstream_unavailable`；`errorType:"server_error"`、`retryable:false`。消息可含渠道 id/上游状态码/截断摘要，必须脱敏 apiKey，不得整段回传上游 body。流中/后续错误用 `UpstreamError(502, code:"upstream_stream_error")`；流中 idle 用 504 `upstream_timeout`。200 非 SSE 可视为可转移失败（code `upstream_bad_response` 等）。
 - `OpenedStream.close()`、`UpstreamClient.close()` 幂等；失败尝试、正常结束、提前关闭都要释放连接/定时器。`chunks` 迭代结束或被 `return()` 时应自行清理资源。
 - 热重载：`updateConfig(config)` 同步、原子地替换内部配置与 Router。新请求使用新渠道/新上游凭据；已打开的流和在途 `open` 继续使用旧 channel/连接直到自然结束，不被打断；无效配置由 API 层在调用前拦截（updateConfig 只接收校验通过的新 AppConfig）。重复重载不能泄漏 Agent/连接/定时器（可按请求/流创建并随关闭清理，或退役旧 Agent 待无引用后关闭）。`close()` 负责最终全部清理。
+- `listModels()`：对当前配置中所有 enabled 渠道（按 endpoint+凭据+extraHeaders 去重，保持配置顺序）并发 `GET {baseUrl}/models`（沿用该渠道 `authHeader/authPrefix/apiKey` 与 `extraHeaders`，`Accept: application/json`，不带请求体）；连接/总耗时受该渠道 `connectTimeoutSec` 与 `firstByteTimeoutSec` 约束，连接与临时 Agent 必须清理。把各成功响应的 `data` 数组合并、按模型 `id` 去重（先出现者保留）、最终返回 `{object:"list", data:[...]}`；单个渠道失败（HTTP 非 2xx、超时、连接错误、非 JSON、缺少 `data` 数组、响应过大）跳过，只要至少一个成功就返回结果。全部失败时抛 `UpstreamError`：全部超时→504 `upstream_timeout`；全部 429→429 `rate_limit_exceeded`；全部 401/403→502 `upstream_auth_error`；其它→502 `upstream_unavailable`；消息只含渠道 id/HTTP 状态摘要，不能包含上游响应体。无启用渠道→503 `no_channel_available`；client 已关闭→503 `upstream_unavailable`。`updateConfig` 之后新调用必须使用新配置；在途 `listModels` 使用调用开始时的配置快照。
 - 测试（`tests/unit/router.test.ts`、`tests/unit/upstream.test.ts`）：用本地临时 HTTP 服务器（`node:http` 监听 `127.0.0.1:0`、chunked 响应、可控延迟/中断）或注入实现；不得访问公网或真实密钥。覆盖上述路由、请求构造、SSE 解析、逐事件惰性产物（同一读取 content+error）、转移、超时与清理。测试不要求模拟 TCP 黑洞。
 
 ## 6. HTTP 运行时 `ts-api-runtime`
@@ -154,6 +156,7 @@ export class UpstreamClient {
 // src/app.ts
 export interface UpstreamLike {
   open(plan: RequestPlan): Promise<OpenedStream>;
+  listModels?(): Promise<Record<string, unknown>>; // 实现时 /v1/models 转接上游；省略则回退静态配置列表（仅测试 fake 用）
   updateConfig?(config: AppConfig): void; // 热重载时调用；fake 未实现时可忽略
   close(): Promise<void>;
 }
@@ -176,7 +179,7 @@ export function createApp(config: AppConfig | string, options?: CreateAppOptions
 - **下游免鉴权**：`/v1/responses`、`/v1/models`、`/healthz` 均不需要 `Authorization` 或任何 API Key。请求不携带 `Authorization`、携带错误的 Bearer、Basic/Token 或任意带空格的字符串时，网关一律忽略该头，不校验、不拒绝、不返回 401 / `WWW-Authenticate`；旧配置中的 `server.api_keys` 同样不生效。请求照常进入 JSON 解析与协议转换，非法 JSON 仍得到 400。上游渠道的 `api_key`/`auth_header`/`auth_prefix` 仍然生效。 
 - 路由：
   - `GET /healthz` → 200 `{"status":"ok"}`。
-- `GET /v1/models` → `{"object":"list","data":[{"id":model.name,"object":"model","created":0,"owned_by":"chat2responses"}]}`，顺序同 YAML。
+- `GET /v1/models`：当上游客户端提供 `listModels()`（真实 `UpstreamClient` 总是提供）时直接返回其结果——即上游 `{baseUrl}/models` 的合并去重列表，格式 `{object:"list", data:[...]}`，列表中的 id 是上游模型名，**不保证等于** YAML 的 `models[].name`；上游错误按 `UpstreamError` 统一 envelope 返回（429/502/503/504），不泄漏上游 body。仅当注入的 fake 没有 `listModels` 时回退到按 YAML 顺序返回静态配置模型（测试/嵌入兼容路径，不属于线上行为）。下游 Authorization 仍然忽略。
   - `POST /v1/responses`：`body` 由 Fastify JSON parser 解析；非法 JSON → 400 `invalid_json`（在 error handler 中把 Fastify 的 `FST_ERR_CTP_INVALID_JSON_BODY`/parser 错误映射成统一 envelope）；`translateRequest(body)` → `plan`；`const opened = await upstream.open(plan)` **必须在开始向下游写任何响应字节前完成**，首字前错误走统一 JSON 错误响应。
     - `plan.stream === true`：`reply.hijack()` + `reply.raw.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control":"no-cache", "X-Accel-Buffering":"no" })`；用 `Readable.from(<async generator，把每个 event 编成 `event: <type>\ndata: <JSON.stringify(event)>\n\n` 的 UTF-8 Buffer/字符串>)` 通过 `node:stream/promises` 的 `pipeline` 接到 `reply.raw`。客户端断开时 pipeline 会销毁 source，确保 `finally` 中 `await opened.close()`。生成器不要吞掉迭代器提前 return 的错误；上游异常由翻译器转成 `response.failed` 事件。编码不额外转义非 ASCII。
     - `plan.stream === false`：`try { result = await collectResponse(plan, opened.chunks); } finally { await opened.close(); }`；`reply.send(result)`（200 JSON）。此路径所有错误都发生在发送前，由统一错误处理输出。
@@ -184,7 +187,7 @@ export function createApp(config: AppConfig | string, options?: CreateAppOptions
 - 错误处理：`setErrorHandler` 对 `GatewayError` 输出 `exc.toBody()` 与 `statusCode`；Fastify JSON 解析/空 body/不支持 content-type 的错误映射为 400 统一 envelope（`invalid_json`/`invalid_request`，超 bodyLimit 为 413）；其它未预期错误记录 `app.log.error` 后返回 500 `{"error":{"message":"Internal server error.","type":"server_error","param":null,"code":"internal_error"}}`，不得泄漏堆栈/密钥。`/v1/responses` 流式开始后的错误不能变成 HTTP 错误。 
 - 日志：Fastify/pino 默认请求日志可保留（不记录请求体/头）；业务生命周期用 `app.log.info/warn` 记录 `model/stream/channel/elapsed_ms/error_code` 等，每次请求最多 start + 一次完成/失败日志；禁止记录 Authorization、apiKey、messages/prompt、完整上游错误体；不要每 token 打日志。`logger:false` 时应安静（测试）。
 - **配置热重载**（追加需求）：当 `config` 为 YAML 路径且 `watch !== false` 时，`createApp` 启动文件监听（建议 `fs.watchFile` 轮询以兼容 Docker 目录 bind mount；去抖 + 串行 reload），并在 `app.close()` 时停止。有效变更后原子切换到新配置（供 `/v1/models` 和新请求读取的当前配置快照），调用 `upstream.updateConfig?.(newConfig)`，更新日志级别（pino），并记录一条 `config.reload ok` 日志（含 generation、模型/渠道数量），host/port 变化时在同一日志中带 warning 标记。在途请求/流继续使用各自启动时拿到的 opened/旧配置，不被打断。`server.host`/`server.port` 的变化不重绑监听，只记录 warning，保持进程启动时的监听地址（其他字段照常生效）；文档说明端口变更需重启。若读取失败、YAML 错误、校验失败或 updateConfig 异常：记录 `config.reload failed` 错误（含可用的失败原因，**保留旧配置**，进程不崩溃；文件修好后下一次变更可再次成功加载。日志不得包含密钥或完整配置内容。`watchIntervalMs` 默认合理值（500~1000ms），可注入较小值用于测试；`createApp` 传入 AppConfig 对象时默认不监听，避免测试/嵌入场景后台句柄不释放。可把监听/重载逻辑放在 `src/configWatcher.ts`。
-- 测试 `tests/unit/app.test.ts`：用 `createApp(config, { upstream: fake, logger: false })`；SSE 测试用真实监听 `app.listen({port:0, host:"127.0.0.1"})` 并解析 `fetch`/undici 的 SSE 响应（`app.inject` 会缓冲，不用于流式背压/断开测试）。用注入 fake upstream 覆盖：无鉴权与忽略任意 Authorization/`api_keys`、`/v1/models`；非法 JSON/非对象；转换错误映射；stream=true 帧格式/头/事件顺序/唯一终止；stream=false JSON；`upstream.open` 失败时未开始 SSE 且 JSON 错误（含 UpstreamError 429/504 等）；`collectResponse`/流翻译失败；opened.close 在成功/失败/断开时被调用；未预期错误 500；`onClose` 关闭 upstream；CLI 可执行 `--help`/缺配置退出码（可选）。还要有一个用真实 request/stream 模块 + fake upstream 的全链路 SSE 用例。
+- 测试 `tests/unit/app.test.ts`：用 `createApp(config, { upstream: fake, logger: false })`；SSE 测试用真实监听 `app.listen({port:0, host:"127.0.0.1"})` 并解析 `fetch`/undici 的 SSE 响应（`app.inject` 会缓冲，不用于流式背压/断开测试）。用注入 fake upstream 覆盖：无鉴权与忽略任意 Authorization/`api_keys`、`/v1/models`（含 fake 提供/不提供 `listModels` 两条路径及其错误 envelope）；非法 JSON/非对象；转换错误映射；stream=true 帧格式/头/事件顺序/唯一终止；stream=false JSON；`upstream.open` 失败时未开始 SSE 且 JSON 错误（含 UpstreamError 429/504 等）；`collectResponse`/流翻译失败；opened.close 在成功/失败/断开时被调用；未预期错误 500；`onClose` 关闭 upstream；CLI 可执行 `--help`/缺配置退出码（可选）。还要有一个用真实 request/stream 模块 + fake upstream 的全链路 SSE 用例。
 - 注意：Fastify 下 `app.close()` 触发 onClose 是正常测试清理。
 
 ## 7. YAML 配置
@@ -196,7 +199,7 @@ YAML 结构、字段、默认值、校验规则与 `config/config.example.yaml`�
 ## 8. 测试与验收
 
 - 各实现者写好自己的单元测试并全部通过。测试不访问公网、不读真实 `~/.codex`、不依赖执行顺序；端口用临时/0。
-- 集成测试（`tests/helpers/**`、`tests/integration/**/*.test.ts`）：真实启动 Fastify 网关 + 本地 Node mock Chat SSE 上游，覆盖端点、无鉴权/忽略任意 Authorization 与旧 `api_keys`、同步文本/usage、SSE 文本/reasoning/工具、function/custom/namespace 闭环、并行工具调用、优先级与首字前转移（成功/失败/不可转移 4xx/全部失败映射）、流中失败 `response.failed`、客户端断开清理、open 错误不开始 SSE、上游请求体不含 Codex 私有字段、热重载等行为。
+- 集成测试（`tests/helpers/**`、`tests/integration/**/*.test.ts`）：真实启动 Fastify 网关 + 本地 Node mock Chat SSE 上游（mock 额外提供 `GET /v1/models`，可按测试设置返回的模型 id 列表），覆盖端点、`/v1/models` 上游转接（多渠合并、去重、配置顺序、渠道鉴权头与下游 Authorization 忽略）、无鉴权/忽略任意 Authorization 与旧 `api_keys`、同步文本/usage、SSE 文本/reasoning/工具、function/custom/namespace 闭环、并行工具调用、优先级与首字前转移（成功/失败/不可转移 4xx/全部失败映射）、流中失败 `response.failed`、客户端断开清理、open 错误不开始 SSE、上游请求体不含 Codex 私有字段、热重载等行为。
 - 热重载测试（`ts-api-runtime` 单测 + `ts-integration-tests` 集成）：以临时 YAML + 短轮询间隔（约 50ms）启动真实 `createApp`，修改文件后等待生效：models 列表/新渠道对新请求生效、请求时的 Authorization 头（含旧/新任意值或缺失）仍被忽略；非法 YAML 或校验失败时旧配置继续服务、修复后再次生效；已开始的长流在重载后继续完成；`app.close()` 后不再重载、无悬挂 watcher 句柄；重载失败/成功日志不含密钥。写入/等待需对文件系统时间戳粒度健壮（轮询等待条件而非固定 sleep）。
 - 真实 Codex E2E（`tests/e2e/**`）：运行方式 `npx tsx tests/e2e/runCodexE2e.ts --scenario text|function_tool|namespace_tool|mixed|custom_tool ...`；支持 `--gateway-url` 外部网关模式（Docker 用，mock 默认监听 0.0.0.0:18090，网关容器通过 `host.docker.internal:18090` 访问；默认错开网关的 18080）、`--codex-bin` 或 `CODEX_BIN` 查找、临时 `CODEX_HOME`（不碰真实 `~/.codex`）、无 Codex 时清晰 SKIP 并以 0 退出（Vitest 中自动 skip）、失败时保留诊断。`custom_tool` 场景在传入 `--model-catalog` 且模型目录使 Codex 发出 `custom` 工具（如 `exec`）时，mock 返回该工具调用、断言 Codex 执行后 `role=tool` 的消息 content 为纯文本，再返回最终文本；若 Codex 未提供 custom 工具则 SKIP。
 - 全量验证命令：`npm run typecheck`、`npm run build`、`npm test`（`CODEX_BIN` 可用时包含真实 Codex E2E）、`docker compose build/up`、真实 Codex Docker 外部模式与容器热重载验证。

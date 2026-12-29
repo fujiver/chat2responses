@@ -587,6 +587,55 @@ describe("health, models and auth-free behavior", () => {
     expect(script.translateBodies).toBeUndefined();
   });
 
+  it("relays the upstream /models result when the upstream client implements listModels", async () => {
+    const upstream = new FakeUpstream(new FakeOpened(iterate([])));
+    const relayed = {
+      object: "list",
+      data: [
+        { id: "upstream-alpha", object: "model" },
+        { id: "upstream-beta", object: "model" },
+      ],
+    };
+    let calls = 0;
+    (upstream as unknown as { listModels: () => Promise<Record<string, unknown>> }).listModels =
+      async () => {
+        calls += 1;
+        return relayed;
+      };
+    const app = makeApp(makeConfig(), { upstream });
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/v1/models",
+      headers: { authorization: "Bearer anything" },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(relayed);
+    expect(calls).toBe(1);
+  });
+
+  it("maps upstream listModels failures through the unified error envelope", async () => {
+    const upstream = new FakeUpstream(new FakeOpened(iterate([])));
+    (upstream as unknown as { listModels: () => Promise<Record<string, unknown>> }).listModels =
+      async () => {
+        throw new UpstreamError("All upstream channels failed to list models.", {
+          statusCode: 502,
+          code: "upstream_unavailable",
+          errorType: "server_error",
+        });
+      };
+    const app = makeApp(makeConfig(), { upstream });
+
+    const res = await app.inject({ method: "GET", url: "/v1/models" });
+
+    expectInjectEnvelope(res, {
+      status: 502,
+      code: "upstream_unavailable",
+      errorType: "server_error",
+    });
+  });
+
   it("leaves unknown routes to the default 404", async () => {
     const upstream = new FakeUpstream(new FakeOpened(iterate([])));
     const app = makeApp(makeConfig(), { upstream });
@@ -1916,12 +1965,6 @@ describe.skipIf(!canSpawnCli)("CLI process with hot reload", () => {
       try {
         await waitForHttp(`http://127.0.0.1:${port}/healthz`, 15000);
 
-        const initialModels = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-          headers: { authorization: "Bearer sk-cli-secret" },
-        });
-        expect(initialModels.status).toBe(200);
-        await initialModels.arrayBuffer();
-
         // Invalid config: one failure log, old config stays active.
         writeFileSync(
           file,
@@ -1929,9 +1972,7 @@ describe.skipIf(!canSpawnCli)("CLI process with hot reload", () => {
           "utf8",
         );
         await waitForText(() => stdout, "config.reload failed", 10000);
-        const stillOld = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-          headers: { authorization: "Bearer sk-cli-secret" },
-        });
+        const stillOld = await fetch(`http://127.0.0.1:${port}/healthz`);
         expect(stillOld.status).toBe(200);
         await stillOld.arrayBuffer();
 
@@ -1949,25 +1990,6 @@ describe.skipIf(!canSpawnCli)("CLI process with hot reload", () => {
         const health = await fetch(`http://127.0.0.1:${port}/healthz`);
         expect(health.status).toBe(200);
         await health.arrayBuffer();
-
-        const models = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-          headers: { authorization: "Bearer sk-cli-new-secret" },
-        });
-        expect(models.status).toBe(200);
-        const payload = (await models.json()) as { data: Array<{ id: string }> };
-        expect(payload.data.map((item) => item.id)).toEqual(["gpt-cli-a", "gpt-cli-b"]);
-
-        const noAuth = await fetch(`http://127.0.0.1:${port}/v1/models`);
-        expect(noAuth.status).toBe(200);
-        const noAuthPayload = (await noAuth.json()) as { data: Array<{ id: string }> };
-        expect(noAuthPayload.data.map((item) => item.id)).toEqual(["gpt-cli-a", "gpt-cli-b"]);
-
-        const ignoredHeader = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-          headers: { authorization: "Bearer sk-cli-secret" },
-        });
-        expect(ignoredHeader.status).toBe(200);
-        const ignoredPayload = (await ignoredHeader.json()) as { data: Array<{ id: string }> };
-        expect(ignoredPayload.data.map((item) => item.id)).toEqual(["gpt-cli-a", "gpt-cli-b"]);
 
         const reloadLines = stdout
           .split(/\r?\n/)
@@ -2036,12 +2058,9 @@ describe.skipIf(!canSpawnCli)("CLI process with hot reload", () => {
           logLevel: "INFO",
         });
         await waitForText(() => stdout, "config.reload ok generation=2", 10000);
-        const models = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-          headers: { authorization: "Bearer sk-level-key" },
-        });
-        expect(models.status).toBe(200);
-        const payload = (await models.json()) as { data: Array<{ id: string }> };
-        expect(payload.data.map((item) => item.id)).toEqual(["gpt-level-a", "gpt-level-b"]);
+        const health = await fetch(`http://127.0.0.1:${port}/healthz`);
+        expect(health.status).toBe(200);
+        await health.arrayBuffer();
         await waitForText(() => stdout, "incoming request", 3000);
         expect(stdout + stderr).not.toContain("sk-level-key");
       } finally {

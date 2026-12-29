@@ -97,7 +97,7 @@ export CHAT2RESPONSES_API_KEY="unused"
 - 同一模型可配多个渠道：`priority` 数字越小越先尝试；同一 `priority` 内按 `weight` 平滑加权轮询分摊流量；只有首个可见增量之前的失败（建连失败、超时、408/429/5xx、首字前流中断或非法响应）才会切换到下一候选。`enabled: false` 的渠道不参与。
 - 切换到另一个模型：把 `config.toml` 的 `model` 改成另一个 `models[].name`（例如上面的 `gpt-5.1-codex`）后重新启动 Codex 即可，无需新增 provider。
 - 若要接多个不同的网关实例，可再定义一组 `[model_providers.<name>]`，并把 `model_provider` 指向其中一个。
-- `GET /v1/models` 返回 YAML 中 `models[].name` 列表，可用于核对名字；Codex 主流程不依赖该端点。
+- `GET /v1/models` 会转接各启用渠道的 `GET {base_url}/models`（合并、去重后返回），因此看到的是**上游模型名**，不保证等于 YAML 中可路由的 `models[].name`。核对 Codex 可用模型名仍以 YAML `models[].name` 为准；Codex 主流程不依赖该端点。
 
 ## 5. 工具兼容范围
 
@@ -146,12 +146,12 @@ export CHAT2RESPONSES_API_KEY="unused"
 
 - 网关不会返回 `401 invalid_api_key`：不携带 `Authorization`、携带错误的 Bearer、Basic/Token 或任意字符串都会正常处理；旧 YAML 中的 `server.api_keys` 也不再校验。你在请求里传的 key 不会影响结果，也不会出现在网关日志中。
 - 若 Codex 报“缺少环境变量”之类错误，确认启动它的进程/终端里为 `config.toml` 中 `env_key` 指定的变量设置了任意非空值；这与网关配置无关。
-- 若修改 YAML 后模型列表/上游路由未变化，按第 7.3 节等待热重载并查看 `config.reload failed` 日志。
+- 若修改 YAML 后上游路由未变化（或 `/v1/models` 未反映新渠道的上游列表），按第 7.3 节等待热重载并查看 `config.reload failed` 日志。
 
 ### 7.3 404 model_not_found
 
 - `config.toml` 的 `model` 必须与 YAML 中某个 `models[].name` 完全一致（区分大小写，注意前后空格）。
-- 修改 YAML 并保存后等待热重载生效（无需重启），并用 `GET /v1/models` 核对当前可用模型名；若网关日志显示热重载失败，先修正配置再保存。
+- 修改 YAML 并保存后等待热重载生效（无需重启），核对 `config.toml` 的 `model` 与 YAML `models[].name` 一致；或通过上游路由/日志确认热重载成功。注意 `GET /v1/models` 返回的是上游列表，不能用它核对下游可路由模型名；若网关日志显示热重载失败，先修正配置再保存。
 - 若 `/responses` 本身返回 404，检查 `base_url` 是否包含 `/v1`，以及 Codex 是否真的把请求发到了网关（而不是旧配置中的其他地址）。
 
 ### 7.4 400 / 429 / 502 / 503 / 504

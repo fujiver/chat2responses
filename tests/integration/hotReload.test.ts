@@ -114,6 +114,8 @@ describe("YAML hot reload", () => {
   it("reloads channels and models for new requests, ignoring Authorization headers", async () => {
     const mockA = await startMockUpstream(textScenario("FROM_A"));
     const mockB = await startMockUpstream(textScenario("FROM_B"));
+    mockA.upstreamModels = ["from-a-model"];
+    mockB.upstreamModels = ["from-b-model"];
     const oldAuth = { Authorization: `Bearer ${OLD_KEY}` };
     const newAuth = { Authorization: `Bearer ${NEW_KEY}` };
     const gw = await startGateway({
@@ -125,7 +127,7 @@ describe("YAML hot reload", () => {
 
     const initialModels = await gw.get("/v1/models", { headers: oldAuth });
     expect(initialModels.status, initialModels.text).toBe(200);
-    expect(initialModels.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
+    expect(initialModels.json().data.map((model: any) => model.id)).toEqual(["from-a-model"]);
     expect(await responseText(gw, oldAuth)).toBe("FROM_A");
     await rewriteConfig(gw.configPath, {
       apiKey: NEW_KEY,
@@ -143,7 +145,7 @@ describe("YAML hot reload", () => {
     for (const headers of [{}, oldAuth, newAuth, { Authorization: "WaTeVer" }]) {
       const models = await gw.get("/v1/models", { headers });
       expect(models.status, models.text).toBe(200);
-      expect(models.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL, "reloaded-model"]);
+      expect(models.json().data.map((model: any) => model.id)).toEqual(["from-b-model"]);
     }
     const anonymousPost = await gw.post("/v1/responses", makeRequest("hi"), {});
     expect(anonymousPost.status, anonymousPost.text).toBe(200);
@@ -176,6 +178,8 @@ describe("YAML hot reload", () => {
   it("keeps the old config while the YAML is syntactically invalid, then applies a fixed config", async () => {
     const mockA = await startMockUpstream(textScenario("FROM_A"));
     const mockB = await startMockUpstream(textScenario("FROM_B"));
+    mockA.upstreamModels = ["from-a-model"];
+    mockB.upstreamModels = ["from-b-model"];
     const oldAuth = { Authorization: `Bearer ${OLD_KEY}` };
     const newAuth = { Authorization: `Bearer ${NEW_KEY}` };
     const gw = await startGateway({
@@ -198,7 +202,7 @@ describe("YAML hot reload", () => {
     // The reloaded config has not taken effect while the file is invalid.
     const notYet = await gw.get("/v1/models", { headers: newAuth });
     expect(notYet.status, notYet.text).toBe(200);
-    expect(notYet.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
+    expect(notYet.json().data.map((model: any) => model.id)).toEqual(["from-a-model"]);
     expect(mockB.snapshot()).toEqual([]);
 
     // Fix the file: the watcher keeps polling and applies the new config.
@@ -210,12 +214,15 @@ describe("YAML hot reload", () => {
 
     const modelsAfterFix = await gw.get("/v1/models", {});
     expect(modelsAfterFix.status, modelsAfterFix.text).toBe(200);
+    expect(modelsAfterFix.json().data.map((model: any) => model.id)).toEqual(["from-b-model"]);
     expect(mockB.snapshot().length).toBeGreaterThanOrEqual(1);
   });
 
   it("keeps the old config on schema validation errors, then applies a fixed config", async () => {
     const mockA = await startMockUpstream(textScenario("FROM_A"));
     const mockB = await startMockUpstream(textScenario("FROM_B"));
+    mockA.upstreamModels = ["from-a-model"];
+    mockB.upstreamModels = ["from-b-model"];
     const oldAuth = { Authorization: `Bearer ${OLD_KEY}` };
     const newAuth = { Authorization: `Bearer ${NEW_KEY}` };
     const gw = await startGateway({
@@ -239,7 +246,7 @@ describe("YAML hot reload", () => {
     }
     const notYet = await gw.get("/v1/models", { headers: newAuth });
     expect(notYet.status, notYet.text).toBe(200);
-    expect(notYet.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
+    expect(notYet.json().data.map((model: any) => model.id)).toEqual(["from-a-model"]);
     expect(mockB.snapshot()).toEqual([]);
 
     await rewriteConfig(gw.configPath, {
@@ -249,6 +256,7 @@ describe("YAML hot reload", () => {
     await waitFor("fixed config to take effect", async () => (await responseText(gw, newAuth)) === "FROM_B");
     const modelsAfterFix = await gw.get("/v1/models", {});
     expect(modelsAfterFix.status, modelsAfterFix.text).toBe(200);
+    expect(modelsAfterFix.json().data.map((model: any) => model.id)).toEqual(["from-b-model"]);
     expect(mockB.snapshot().length).toBeGreaterThanOrEqual(1);
   });
 
@@ -257,6 +265,7 @@ describe("YAML hot reload", () => {
     const slowScenario = () => sse(slowTextChunks(chunksCount, { text: "tick" }), { delayBetween: 0.02 });
     const mockA = await startMockUpstream(slowScenario);
     const mockB = await startMockUpstream(textScenario("FROM_B"));
+    mockB.upstreamModels = ["from-b-model"];
     const oldAuth = { Authorization: `Bearer ${OLD_KEY}` };
     const newAuth = { Authorization: `Bearer ${NEW_KEY}` };
     const gw = await startGateway({
@@ -295,7 +304,7 @@ describe("YAML hot reload", () => {
       const response = await gw.get("/v1/models", { headers: newAuth });
       if (response.status !== 200) return false;
       const ids = (response.json().data as Array<{ id: string }>).map((model) => model.id);
-      return ids.includes("reloaded-model");
+      return ids.includes("from-b-model");
     });
 
     // The old stream is still in flight when the new config becomes active.
@@ -315,8 +324,11 @@ describe("YAML hot reload", () => {
     expect(terminal.type).toBe("response.completed");
     const expectedText = Array.from({ length: chunksCount }, (_, index) => `tick${index} `).join("");
     expect(terminal.data.response.output[0].content[0].text).toBe(expectedText);
-    expect(mockA.snapshot()).toHaveLength(1);
-    expect(mockA.snapshot()[0]!.completed).toBe(true);
+    // Polling `/v1/models` before the reload lands may GET mock A's model list,
+    // but the in-flight conversation must have been the only chat request.
+    const chatRequestsToA = mockA.snapshot().filter((request) => request.method === "POST");
+    expect(chatRequestsToA).toHaveLength(1);
+    expect(chatRequestsToA[0]!.completed).toBe(true);
   });
 
   it("stops watching the config file after app.close()", async () => {

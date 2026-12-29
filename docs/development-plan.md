@@ -96,7 +96,7 @@
 
 ### 3.1 纳入 v1
 
-- `POST /v1/responses`：`stream=true`（SSE）与 `stream=false`（同步 JSON）；`GET /v1/models`；`GET /healthz`。
+- `POST /v1/responses`：`stream=true`（SSE）与 `stream=false`（同步 JSON）；`GET /v1/models`（转接上游 `{base_url}/models` 并合并去重）；`GET /healthz`。
 - 请求：`input` 字符串或 item 数组；role `system`/`developer`/`user`/`assistant`；文本 part `input_text`/`output_text`/`text`；user 图片 `input_image`（`image_url` 形式）；工具历史 `function_call`、`function_call_output`、`custom_tool_call`、`custom_tool_call_output`；工具定义 `function`、`custom` 及包含 function/custom 的 `namespace` 分组；并行工具调用。
 - 请求字段：`instructions`、`tool_choice`（字符串或指定 function/custom）、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`text.format`（text/json_object/json_schema）；忽略 `reasoning`/`store`/`include`/`metadata` 等非 Chat 字段。
 - 响应：SSE 文本、reasoning summary、function_call、custom_tool_call 的 added/delta/done；`response.created`/`in_progress`/`completed`/`failed`；同步 JSON 响应对象与流式 `completed.response` 同构；usage（prompt/completion/total/cached/reasoning，缺失为零值结构）。
@@ -144,7 +144,7 @@ OpenAI Chat Completions 兼容上游渠道（同一模型可有多个优先级/�
 | `src/protocol/request.ts` | Responses 请求 → Chat 请求 |
 | `src/protocol/stream.ts` | Chat chunk 流 → Responses SSE 事件 / `collectResponse` |
 | `src/router.ts` | 优先级分组 + 平滑加权轮询候选排序 |
-| `src/upstream.ts` | undici 上游请求、Chat SSE 增量解析、超时、首字前故障转移 |
+| `src/upstream.ts` | undici 上游请求、Chat SSE 增量解析、上游 `/models` 转接、超时、首字前故障转移 |
 | `src/app.ts` | Fastify 应用工厂、路由、SSE 管线、错误与日志（不校验下游 Authorization） |
 | `src/index.ts` | CLI `--config PATH`、启动与优雅关闭 |
 
@@ -165,7 +165,7 @@ OpenAI Chat Completions 兼容上游渠道（同一模型可有多个优先级/�
 | 方法与路径 | 下游鉴权 | 说明 |
 | --- | --- | --- |
 | `POST /v1/responses` | 不需要 | 主端点；Responses JSON；`stream` 缺省 false；Authorization 被忽略 |
-| `GET /v1/models` | 不需要 | 配置的模型列表；Authorization 被忽略 |
+| `GET /v1/models` | 不需要 | 转接各启用上游的 `GET {base_url}/models`，按配置顺序合并并按 id 去重；Authorization 被忽略；返回的是上游模型 id（不等于网关可路由的 `models[].name`） |
 | `GET /healthz` | 否 | 存活检查 |
 
 错误统一为 `{"error":{"message","type","param","code"}}`。网关不产生 401。状态码：400 请求/转换不合法（含 `invalid_json`、`invalid_request`、`duplicate_tool`）或上游拒绝请求；404 模型未配置或上游模型不存在；429 所有可用渠道均因限流失败；502 上游失败/鉴权失败/不可用；503 无可用渠道（`no_channel_available`）；504 上游超时；500 未预期内部错误。SSE 开始后发生的上游错误 HTTP 状态仍为 200，只以唯一的 `response.failed` 结束。
@@ -340,9 +340,10 @@ E2E 的 Codex 可通过 `--codex-bin`/`CODEX_BIN` 指定（本机不在 PATH）�
 
 - **实现状态**：已完全切换为 TypeScript + Node.js。运行时为 Fastify 5.12.10 + undici 8.14.1 + zod 4.6.7 + yaml 2.9.1；TypeScript 5.9.3（strict，ESM/NodeNext）；测试为 Vitest 5.1.2。本机开发运行时为 Node 27.0.0-alpha.0.5.0，Docker 运行时为 `node:24-slim`（Node v24.24.0）。Python 实现、18 个 Python 测试文件、`pyproject.toml`、`.venv`、pytest/ruff 缓存与 `.research` 研究文件均已删除；最终仓库只保留 TS/Node 实现与文档。
 - **静态验证**：`npm run typecheck` exit 0；`npm run build` exit 0，生成 `dist/index.js` 等产物。
-- **测试结果**：需求调整为“下游免鉴权”后，`npm run typecheck`、`npm run build` 通过；`tests/unit` + `tests/integration` 共 13 个文件、**562 项全部通过**（0 失败、0 跳过，约 5.2s），构成为单元 502 项（请求转换 297、ToolRegistry 21、流式转换 36、路由 12、上游客户端 65、Fastify 运行时/热重载/CLI 71）+ 集成 60 项（含热重载 5 项）；真实 Codex E2E `tests/e2e/codex.e2e.test.ts` **5 项全部通过**（含 `custom_tool`，5 个场景均在真实网关 + 真实 Codex 0.180.0-alpha.5.1 下通过）。在删除 Python 残留后的迁移验证中曾以 `CODEX_BIN` 全量运行 565 项通过；E2E 无 Codex 时自动 skip，其余测试仍全部通过。
+- **测试结果**：需求调整为“下游免鉴权 + `/v1/models` 转接上游”后，`npm run typecheck`、`npm run build` 通过；`tests/unit` + `tests/integration` 共 13 个文件、**569 项全部通过**（0 失败、0 跳过，约 5.3s），构成为单元 509 项（请求转换 297、ToolRegistry 21、流式转换 36、路由 12、上游客户端 70、Fastify 运行时/热重载/CLI 73）+ 集成 60 项（含热重载 5 项）；真实 Codex E2E `tests/e2e/codex.e2e.test.ts` **5 项全部通过**（含 `custom_tool`，使用本机更新后的 Codex 可执行文件，5 个场景均在真实网关下通过）。E2E 无 Codex 时自动 skip，其余测试仍全部通过。
 - **免鉴权验证**：单元与集成测试覆盖“无 Authorization、错误 Bearer、Basic/Token、空 Bearer、带空格的任意值”均不返回 401，`/v1/models` 与 `/v1/responses` 正常处理；旧式 `server.api_keys` 可加载但被忽略；携带任意 Authorization 的重载后请求同样被忽略。真实容器验证：不带 Authorization、错误 Bearer、Basic、空 Bearer、任意 Bearer 访问 `/v1/models` 均返回 200；不带 Authorization 与带错误 Bearer 的 `/v1/responses` 均返回 200（`E2E_TEXT_OK`）。
-- **热重载验证**：单元测试 6 项 + 集成测试 5 项（真实临时 YAML、短轮询间隔）通过：修改 `models`/`channels` 后新请求走新渠道、`/v1/models` 更新，任意/缺失 Authorization 仍被忽略；非法 YAML 与 schema 校验失败时保留旧配置，修复后自动生效；在途慢速长流在重载期间完整完成；`app.close()` 后 watcher 停止。真实 Docker 容器内额外验证：修改挂载的 `config/config.yaml` 新增 `reloaded-model` 后无需重启，无 Authorization 的 `GET /v1/models` 立即列出 3 个模型，日志出现 `config.reload ok generation=2 models=3 channels=3`。
+- **热重载验证**：单元测试 6 项 + 集成测试 5 项（真实临时 YAML、短轮询间隔）通过：修改 `models`/`channels` 后新请求走新渠道、`/v1/models`（转接上游后）反映新渠道的上游列表，任意/缺失 Authorization 仍被忽略；非法 YAML 与 schema 校验失败时保留旧配置，修复后自动生效；在途慢速长流在重载期间完整完成；`app.close()` 后 watcher 停止。真实 Docker 容器内额外验证：修改挂载的 `config/config.yaml` 新增 `reloaded-model` 后无需重启，日志出现 `config.reload ok generation=2 models=3 channels=3`（该次验证时 `/v1/models` 尚未改为上游转接）。
+- **`/v1/models` 转接验证**：单测/集成覆盖各启用渠道并发 `GET {baseUrl}/models`（渠道鉴权头、Accept JSON、无请求体）、按配置顺序合并并按 id 去重、失败渠道跳过、全部失败映射 429/504/502（503 无渠道/已关闭）、非法响应不回传上游 body、`updateConfig` 后使用新渠道、下游 Authorization 仍忽略；真实配置上游（30 个模型）经临时端口 28090 的网关闭环验证：无 Authorization `GET /v1/models` 返回 200，包含 `DeepSeek-V4.1-Flash` 等 30 个上游模型 id。注意运行在 18080 上的旧进程需重启后才会加载该功能。
 - **Docker 验证**：`docker compose build` 成功构建 `chat2responses:local`（Node 24 多阶段、非 root、仅生产依赖，runtime 镜像不含 config）；容器以只读挂载 `./config` 启动并达到 `healthy`。验证时宿主机 `18080` 被一个仍在运行的旧版 `node dist/index.js` 进程占用（不是本次启动，未终止），因此用临时 Compose override 将宿主端口发布为 `28080`（容器内仍监听 18080，`compose.yaml` 默认仍为 `18080:18080`），`GET http://127.0.0.1:28080/healthz` 返回 `{"status":"ok"}`。容器日志扫描未出现占位 Authorization、上游 key。
 - **真实 Codex + Docker E2E**：经 `http://127.0.0.1:28080` 的容器网关以外部模式运行 `tests/e2e/runCodexE2e.ts`（未传 `--gateway-api-key`，网关配置也没有 api_keys，Codex 仍会发送占位 Authorization），`text`、`function_tool`、`namespace_tool`、`mixed` 四个场景全部 PASS；以 `deepseek-flash` + `--model-catalog C:/Users/Administrator/.codex/models.json` 运行 `custom_tool`（Codex code-mode custom `exec`）也 PASS（2 轮请求，最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。本地模式 5 个场景同样全部 PASS。
 - **待人工确认的边界**：本机 Docker Hub 直连受限且默认镜像站 `docker.aityp.com` 返回 401，验证时从可用镜像站拉取 `node:24-slim` 后打标准标签完成构建；Dockerfile/Compose 未写死私有镜像，目标环境可按 docs/deployment.md 配置 npm 源或导入镜像。远程压缩、`response.incomplete`、真实上游模型对 custom 包装与 `reasoning_field` 的适配仍按第 13 节作为已知边界，由真实渠道验收。

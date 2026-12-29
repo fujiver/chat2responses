@@ -548,7 +548,7 @@ describe("health, models and auth-free behavior", () => {
   it.each(ignoredResponseAuthCases)(
     "responses needs no auth and ignores supplied credentials: %s",
     async (_label, headers) => {
-      const script = installFakeProtocol({});
+      const script = installFakeProtocol({ translateBodies: [] });
       const upstream = new FakeUpstream(new FakeOpened(iterate([])));
       const app = makeApp(makeConfig(), { upstream });
       const res = await app.inject({
@@ -1178,7 +1178,7 @@ describe("app lifecycle and configuration", () => {
     expect(upstream.closed).toBe(1);
   });
 
-  it("loads config from a YAML path (string) and serves only its keys/models", async () => {
+  it("loads config from a YAML path (string), serves its models and ignores api_keys", async () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, "config.yaml");
     writeConfig(configPath, {
@@ -1190,21 +1190,20 @@ describe("app lifecycle and configuration", () => {
     });
     const upstream = new FakeUpstream(new FakeOpened(iterate([])));
     const app = makeApp(configPath, { upstream, watch: false });
-    const accepted = await app.inject({
-      method: "GET",
-      url: "/v1/models",
-      headers: { authorization: "Bearer sk-file-key" },
-    });
+    const accepted = await app.inject({ method: "GET", url: "/v1/models" });
     expect(accepted.statusCode).toBe(200);
     expect((accepted.json() as { data: Array<{ id: string }> }).data.map((item) => item.id)).toEqual([
       "gpt-file",
     ]);
-    const rejected = await app.inject({
+    const withIgnoredAuth = await app.inject({
       method: "GET",
       url: "/v1/models",
       headers: AUTH,
     });
-    expect(rejected.statusCode).toBe(401);
+    expect(withIgnoredAuth.statusCode).toBe(200);
+    expect((withIgnoredAuth.json() as { data: Array<{ id: string }> }).data.map((item) => item.id)).toEqual([
+      "gpt-file",
+    ]);
     expect(upstream.closed).toBe(0);
   });
 
@@ -1239,7 +1238,7 @@ describe("app lifecycle and configuration", () => {
 type ReloadableApp = FastifyInstance & { reloadConfig(): Promise<void> };
 
 describe("YAML hot reload", () => {
-  it("applies new api_keys/models for new requests and notifies the upstream", async () => {
+  it("applies new models and log level for new requests and notifies the upstream", async () => {
     const dir = makeTempDir();
     const file = path.join(dir, "config.yaml");
     writeConfig(file, { keys: ["sk-old-key"], modelNames: ["gpt-old"], logLevel: "WARNING" });
@@ -1247,13 +1246,7 @@ describe("YAML hot reload", () => {
     // No `watch` option: a string path watches by default.
     const app = makeApp(file, { upstream, watchIntervalMs: 30 });
 
-    await waitForModels(app, "sk-old-key", ["gpt-old"], 1500);
-    const before = await app.inject({
-      method: "GET",
-      url: "/v1/models",
-      headers: { authorization: "Bearer sk-new-key" },
-    });
-    expect(before.statusCode).toBe(401);
+    await waitForModels(app, "ignored", ["gpt-old"], 1500);
 
     writeConfig(file, {
       keys: ["sk-new-key"],
@@ -1262,20 +1255,17 @@ describe("YAML hot reload", () => {
     });
     await waitForModels(app, "sk-new-key", ["gpt-new-a", "gpt-new-b"], 3000);
 
-    const oldKey = await app.inject({
+    const noAuth = await app.inject({ method: "GET", url: "/v1/models" });
+    expect(noAuth.statusCode).toBe(200);
+    const withIgnoredAuth = await app.inject({
       method: "GET",
       url: "/v1/models",
       headers: { authorization: "Bearer sk-old-key" },
     });
-    expectInjectEnvelope(oldKey, {
-      status: 401,
-      code: "invalid_api_key",
-      errorType: "authentication_error",
-    });
+    expect(withIgnoredAuth.statusCode).toBe(200);
 
     expect(upstream.updatedConfigs.length).toBeGreaterThanOrEqual(1);
     const updated = upstream.updatedConfigs.at(-1)!;
-    expect(updated.server.apiKeys.map((item) => item.key)).toEqual(["sk-new-key"]);
     expect(updated.models.map((model) => model.name)).toEqual(["gpt-new-a", "gpt-new-b"]);
     expect(updated.server.logLevel).toBe("DEBUG");
 
@@ -1323,7 +1313,10 @@ describe("YAML hot reload", () => {
       url: "/v1/models",
       headers: { authorization: "Bearer sk-broken-key" },
     });
-    expect(brokenKey.statusCode).toBe(401);
+    expect(brokenKey.statusCode).toBe(200);
+    expect((brokenKey.json() as { data: Array<{ id: string }> }).data.map((item) => item.id)).toEqual([
+      "gpt-stable",
+    ]);
     expect(upstream.updatedConfigs).toHaveLength(0);
 
     writeConfig(file, { keys: ["sk-fixed-key"], modelNames: ["gpt-fixed"] });
@@ -1437,12 +1430,13 @@ describe("YAML hot reload", () => {
 
     writeConfig(file, { keys: ["sk-new"], modelNames: ["gpt-new"] });
     await sleep(300);
-    const newKey = await app.inject({
+    const stale = await app.inject({
       method: "GET",
       url: "/v1/models",
       headers: { authorization: "Bearer sk-new" },
     });
-    expect(newKey.statusCode).toBe(401);
+    expect(stale.statusCode).toBe(200);
+    expect((stale.json() as { data: Array<{ id: string }> }).data.map((item) => item.id)).toEqual(["gpt-old"]);
     expect(upstream.updatedConfigs).toHaveLength(0);
 
     await (app as ReloadableApp).reloadConfig();
@@ -1963,11 +1957,17 @@ describe.skipIf(!canSpawnCli)("CLI process with hot reload", () => {
         const payload = (await models.json()) as { data: Array<{ id: string }> };
         expect(payload.data.map((item) => item.id)).toEqual(["gpt-cli-a", "gpt-cli-b"]);
 
-        const oldKey = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+        const noAuth = await fetch(`http://127.0.0.1:${port}/v1/models`);
+        expect(noAuth.status).toBe(200);
+        const noAuthPayload = (await noAuth.json()) as { data: Array<{ id: string }> };
+        expect(noAuthPayload.data.map((item) => item.id)).toEqual(["gpt-cli-a", "gpt-cli-b"]);
+
+        const ignoredHeader = await fetch(`http://127.0.0.1:${port}/v1/models`, {
           headers: { authorization: "Bearer sk-cli-secret" },
         });
-        expect(oldKey.status).toBe(401);
-        await oldKey.arrayBuffer();
+        expect(ignoredHeader.status).toBe(200);
+        const ignoredPayload = (await ignoredHeader.json()) as { data: Array<{ id: string }> };
+        expect(ignoredPayload.data.map((item) => item.id)).toEqual(["gpt-cli-a", "gpt-cli-b"]);
 
         const reloadLines = stdout
           .split(/\r?\n/)

@@ -1,7 +1,7 @@
 # chat2responses 单机部署编排（Node.js / TypeScript 网关）。
 # 使用前先准备配置（config/config.yaml 不入库）：
 #   cp config/config.example.yaml config/config.yaml
-# 并按实际环境编辑其中的 server.api_keys、models 与上游渠道。
+# 并按实际环境编辑其中的 models 与上游渠道（下游调用无需 api_keys/鉴权）。
 #
 # 注意：
 # - 若修改 YAML 的 server.port，必须同步修改下面的 ports 映射与 healthcheck 中的端口。

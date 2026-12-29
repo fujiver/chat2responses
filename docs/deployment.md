@@ -16,8 +16,7 @@
   ```
 
   按实际环境编辑至少以下内容：
-  - `server.api_keys`：下游调用方（Codex 等）使用的 Bearer key，至少一个、key/name 不得重复；
-  - `models[].name`：下游模型名（需与 Codex 的 `model` 一致）；
+   - `models[].name`：下游模型名（需与 Codex 的 `model` 一致）；
   - 各渠道 `base_url`（`http(s)://...`，通常以 `/v1` 结尾，网关自动追加 `/chat/completions`）、`api_key`、`upstream_model`（缺省为下游模型名）、`priority` / `weight` / `enabled`；
   - 超时、`include_usage`、`max_tokens_field`、`reasoning_field` 等按上游能力调整。
 - **启动时**配置错误：进程会把 `Configuration error: ...` 打印到 stderr 并以退出码 `2` 退出（不会带着不完整配置继续启动）。**运行中**热重载遇到无效 YAML、校验失败或文件暂时不可读/被删除时不会退出：网关保留旧配置、记录错误日志，修正并再次保存后即可重新生效（见第 3 节）。
@@ -89,7 +88,7 @@ docker compose logs --tail 100 gateway
 
 1. 编辑并保存 `config/config.yaml`（无需重新构建镜像，也无需重启；文件通过只读 bind mount 进入容器）。
 2. 网关通过 watch 轮询（默认间隔 1 秒，约 1 秒内生效）检测文件变化，重新加载并原子替换配置快照：
-   - `server.api_keys`、`models` / `channels`、`server.log_level` 等配置对新请求生效，`GET /v1/models` 反映新的模型列表；
+   - `models` / `channels`、`server.log_level` 等配置对新请求生效，`GET /v1/models` 反映新的模型列表（下游调用不需要 `api_keys`；旧配置中保留的 `api_keys` 会被接受但忽略）；
    - 在途请求与流式响应继续使用开始时的旧配置快照完成，不中断；
    - Docker bind mount 下同样通过文件轮询检测；编辑器先写临时文件再原子替换的保存方式也可用。
 3. 可选：保存前/后也可用一次性容器或本机命令校验配置（不会启动服务，也不影响正在运行的网关）。镜像内有编译好的 `dist/config.js`，可直接调用 `loadConfig`：
@@ -152,7 +151,7 @@ docker compose logs --tail 100 gateway
 
   `Dockerfile` 中的 `EXPOSE 18080` 与 `HEALTHCHECK` 只是镜像默认值；使用 `compose.yaml` 时会以 Compose 的端口映射和 healthcheck 为准。若在 Compose 之外直接 `docker run` 镜像并改了 YAML 端口，则还需自行覆盖 `-p` 与健康检查/重新构建镜像，否则镜像默认健康检查会探测错误端口。
 - `server.host` 在容器内应保持 `0.0.0.0`；若改成 `127.0.0.1`，端口映射将无法访问容器内服务。热重载不会改变已绑定的监听地址/端口，修改 `server.host` / `server.port` 后必须重启/重建容器。本地直接用 `node dist/index.js` 运行时可把 `server.host` 设为 `127.0.0.1` 仅允许本机访问，同样需要重启进程。
-- **缩小暴露面**：网关只应被本机或受信网络访问时，把端口发布改为 `"127.0.0.1:18080:18080"`（或反向代理/防火墙限制来源）。网关自身仍需 Bearer 鉴权，但不要因此把端口无防护地暴露到公网。
+- **缩小暴露面**：网关**没有下游鉴权**，请求不带或携带任意 `Authorization` 都会照常处理。因此只应让本机、受信网络或反向代理访问；公网/多租户部署必须在前面加鉴权层（反向代理、API 网关、VPN 等），或把端口发布改为 `"127.0.0.1:18080:18080"` 并配合防火墙限制来源。
 
 ### 5.2 上游网络
 
@@ -172,7 +171,7 @@ docker compose logs --tail 100 gateway
 
 ## 6. 密钥与文件权限
 
-- `config/config.yaml` 含网关 key 与上游 key：已在 `.gitignore` 和 `.dockerignore` 中排除；镜像不复制该文件（运行时只读挂载）。不要提交到版本库，不要放进镜像层。
+- `config/config.yaml` 含上游渠道 `api_key`（以及可能保留的旧式 `api_keys` 兼容字段）：已在 `.gitignore` 和 `.dockerignore` 中排除；镜像不复制该文件（运行时只读挂载）。不要提交到版本库，不要放进镜像层。
 - 容器以非 root 用户 `app`（uid/gid `10001`）运行，挂载的配置文件必须对该 uid **可读**，`config` 目录必须对该 uid **可进入**：
   - Linux 推荐：把文件属主设为 10001，例如 `sudo chown 10001:10001 config/config.yaml && sudo chmod 600 config/config.yaml`，并保证目录可进入（如 `chmod 755 config`）；
   - 或使用 `chmod 640` + 属组 10001（保持文件不全局可读）；
@@ -289,24 +288,24 @@ docker compose up -d --no-build
    ```
 
    预期：`gateway` 状态 `healthy`，`/healthz` 返回 `{"status":"ok"}`；日志显示进程监听 `server.host:server.port`（来自 YAML），无配置错误。
-5. **鉴权与模型列表**：
+5. **模型列表（无需鉴权，Authorization 会被忽略）**：
 
    ```bash
-   curl -i -H "Authorization: Bearer <gateway key>" http://127.0.0.1:18080/v1/models
-   curl -i http://127.0.0.1:18080/v1/models          # 预期 401，带 WWW-Authenticate: Bearer
+   curl -i http://127.0.0.1:18080/v1/models
+   curl -i -H "Authorization: Bearer anything" http://127.0.0.1:18080/v1/models
    ```
 
-   `/v1/models` 中的数据应与 YAML 中 `models[].name` 顺序一致。
+   两个请求都应返回 200；`/v1/models` 中的数据应与 YAML 中 `models[].name` 顺序一致。网关不校验下游凭据，不会返回 401。
 6. **转发功能**（需把 YAML 的上游指向真实可用的 Chat SSE 上游或测试用 mock 上游）：
 
    ```bash
    # 非流式
-   curl -sS -H "Authorization: Bearer <gateway key>" -H "Content-Type: application/json" \
+   curl -sS -H "Content-Type: application/json" \
      -d '{"model":"<YAML 中的模型名>","input":"Say hello","stream":false}' \
      http://127.0.0.1:18080/v1/responses
 
    # 流式：观察 response.created … response.completed 事件序列
-   curl -N -sS -H "Authorization: Bearer <gateway key>" -H "Content-Type: application/json" \
+   curl -N -sS -H "Content-Type: application/json" \
      -d '{"model":"<YAML 中的模型名>","input":"Say hello","stream":true}' \
      http://127.0.0.1:18080/v1/responses
    ```
@@ -319,7 +318,6 @@ docker compose up -d --no-build
    ```bash
    npx tsx tests/e2e/runCodexE2e.ts \
      --gateway-url http://127.0.0.1:18080 \
-     --gateway-api-key "<网关 key>" \
      --model "<YAML 中的模型名>" \
      --scenario text
    ```
@@ -332,18 +330,19 @@ docker compose up -d --no-build
 ### 本次交付验证记录
 
 - `docker compose config` 通过；`docker compose build` 成功构建 `chat2responses:local`；镜像以用户 `app`（uid 10001）运行，runtime 镜像仅含生产依赖、`dist/`、`node_modules/` 与 `package.json`，不含 `config.yaml`。
-- 端口统一为 **18080** 后，用默认 `docker compose up -d --build`（无需 override）启动，容器以只读挂载 `./config` 运行并达到 `healthy`，`GET http://127.0.0.1:18080/healthz` 返回 `{"status":"ok"}`，端口映射为 `18080:18080`。
-- 在真实 Codex CLI 0.180.0-alpha.5.1 下，用外部网关模式经 `http://127.0.0.1:18080` 的容器网关跑通 `text`、`function_tool`、`namespace_tool`、`mixed`，并以 `deepseek-flash` + `--model-catalog` 跑通 `custom_tool`（最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。随后在不重启容器的情况下修改挂载 YAML 轮换网关 key，约 1 秒内 `GET /v1/models` 仍正常返回两个模型、新 key 200、旧 key 401，日志出现 `config.reload ok generation=2 ...`。
-- 容器日志扫描未出现任何网关/上游 key 或 `Authorization` 头。
+- 下游免鉴权版本验证时，宿主机 `18080` 被一个仍在运行的旧版 `node dist/index.js` 进程占用（非本次启动，未终止），因此用临时 Compose override 将宿主端口发布为 `28080`（容器内仍监听 18080，本文件默认仍为 `18080:18080`）；容器以只读挂载 `./config` 运行并达到 `healthy`，`GET http://127.0.0.1:28080/healthz` 返回 `{"status":"ok"}`。
+- 免鉴权检查：对容器网关 `GET /v1/models` 不带 Authorization、错误 Bearer、Basic、空 Bearer、任意 Bearer 均返回 200；`POST /v1/responses` 不带 Authorization 与带错误 Bearer 均返回 200（非流式输出 `E2E_TEXT_OK`）。
+- 在真实 Codex CLI 0.180.0-alpha.5.1 下，用外部网关模式经 `http://127.0.0.1:28080` 的容器网关（未传 `--gateway-api-key`，YAML 无 api_keys，Codex 仍发送占位 Authorization）跑通 `text`、`function_tool`、`namespace_tool`、`mixed`，并以 `deepseek-flash` + `--model-catalog` 跑通 `custom_tool`（最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。随后不重启容器修改挂载 YAML 新增 `reloaded-model`，约 1 秒内无 Authorization 的 `GET /v1/models` 列出 3 个模型，日志出现 `config.reload ok generation=2 models=3 channels=3`。
+- 容器日志扫描未出现占位 Authorization 值、上游渠道 key 或 `Authorization` 头。
 - 本机 Docker Hub 直连受限且默认镜像站 `docker.aityp.com` 返回 401；验证时从可用镜像站拉取 `node:24-slim` 并打标准标签完成本地构建。Dockerfile 未写死私有镜像，目标环境可直接使用官方源、镜像站或第 7 节的内网/离线方案。
 
 ## 10. 排障清单
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
-| 容器启动即退出/反复重启，日志有 `Configuration error:`（仅启动/重启时发生；运行中的热重载失败不会让容器退出） | `config/config.yaml` 不存在或路径被挂成了目录；YAML 语法错误；字段拼错（未知字段被拒绝）；`api_keys` 为空；模型无启用渠道；`base_url` 非 http(s)；`priority`/`weight`/超时非法；`${VAR}` 未传入；文件对 uid 10001 不可读 | 看 `docker compose logs gateway` 的定位信息；确认挂载的是 `./config` 目录且文件存在；`chmod`/`chown`；按第 3 节用一次性容器做配置加载校验 |
+| 容器启动即退出/反复重启，日志有 `Configuration error:`（仅启动/重启时发生；运行中的热重载失败不会让容器退出） | `config/config.yaml` 不存在或路径被挂成了目录；YAML 语法错误；字段拼错（未知字段被拒绝）；模型无启用渠道；`base_url` 非 http(s)；`priority`/`weight`/超时非法；`${VAR}` 未传入；文件对 uid 10001 不可读 | 看 `docker compose logs gateway` 的定位信息；确认挂载的是 `./config` 目录且文件存在；`chmod`/`chown`；按第 3 节用一次性容器做配置加载校验 |
 | 本地 `node dist/index.js` 启动即退出，输出 `Configuration error:` | `--config` 路径不存在/拼错；YAML 非法；`${VAR}` 未在当前 shell 设置 | 检查 `--config` 路径；在该 shell 用第 3 节校验命令加载配置；确认变量已导出（`$env:VAR` / `export VAR`） |
-| 保存 YAML 后新配置未生效，日志有配置加载/热重载错误（旧配置仍可服务） | YAML 无效；校验失败（未知字段、重复 key/name、无启用渠道、`base_url` 或超时非法、`${VAR}` 缺失）；文件暂时不可读/无权限/被删除；保存后尚未到下次轮询（约 1 秒内）；编辑或挂载了错误的文件 | 网关会保留旧配置且不退出；等待约 1 秒重试；按日志修正文件并再次保存即可生效；确认容器内读到的文件与宿主机编辑的是同一份（`docker compose exec gateway sh -c 'cat /app/config/config.yaml'`）；不要用重启来掩盖校验错误 |
+| 保存 YAML 后新配置未生效，日志有配置加载/热重载错误（旧配置仍可服务） | YAML 无效；校验失败（未知字段、模型名或 channel id 重复、无启用渠道、`base_url` 或超时非法、`${VAR}` 缺失）；文件暂时不可读/无权限/被删除；保存后尚未到下次轮询（约 1 秒内）；编辑或挂载了错误的文件 | 网关会保留旧配置且不退出；等待约 1 秒重试；按日志修正文件并再次保存即可生效；确认容器内读到的文件与宿主机编辑的是同一份（`docker compose exec gateway sh -c 'cat /app/config/config.yaml'`）；不要用重启来掩盖校验错误 |
 | 修改 `server.port` / `server.host` 后监听未变化，日志有警告 | 热重载不会重绑监听地址/端口，需重启/重建容器 | 同步 `compose.yaml` 的 `ports` 与 healthcheck 端口后 `docker compose up -d`；只改宿主机端口时无需改 YAML/healthcheck，改完 Compose 映射后 `docker compose up -d` 重建即可 |
 | 修改 `${VAR}` 对应的环境变量值后未生效 | 进程环境在启动时固定；保存 YAML 只会按当前进程环境重新展开占位符 | 以新环境变量重启/重建进程或容器（Compose：`docker compose up -d`，必要时 `--force-recreate`）；本地 Node 需重启进程 |
 | 容器 `unhealthy`，但宿主机 curl 能通 | YAML `server.port` 改了但未同步 Compose healthcheck/未重启容器（热重载不会重绑端口）；或把端口发布映射理解成了容器端口变更 | 同步 `ports` 与 healthcheck 端口并重启/重建（`docker compose up -d`）；只改宿主机端口时无需改 healthcheck |
@@ -352,7 +351,7 @@ docker compose up -d --no-build
 | `npm ci` 失败（本地或 `docker compose build`） | Node 版本过低（`undici` 8 需 Node ≥ 22.19，推荐 24 LTS）；`package.json` 与 `package-lock.json` 不一致；npm 源不可达/需认证；内网构建未传 `NPM_CONFIG_REGISTRY` | 核对 `node -v`、lock 文件是否完整；检查网络与 npm 源；Docker 构建时传 `--build-arg NPM_CONFIG_REGISTRY=...`；不要手改 lock 文件 |
 | `npm run build` 失败 | TypeScript 报错；devDependencies 被省略（例如只执行了 `npm ci --omit=dev`）；缺少 `tsconfig*.json` | 在完整依赖环境下重新 `npm ci` 后再 `npm run build`；Docker 构建阶段已安装 devDependencies，查看构建日志中的具体编译错误 |
 | Docker 构建拉取基础镜像失败 | 无法访问 Docker Hub / 内网镜像仓库未配置 | 配置 registry mirror，或预拉取/导入 `node:24-slim` 并打同名 tag（见第 7 节） |
-| `401 invalid_api_key` | `Authorization` 缺失/格式错误；key 与 YAML `server.api_keys` 不匹配；使用了上游 key；修改 YAML 后热重载尚未完成（约 1 秒内）或保存的配置无效（仍用旧 key）；改的是 `${VAR}` 环境变量但未重启；容器挂载的不是编辑的那份文件 | 等待约 1 秒再用 curl 验证；查看网关日志是否有热重载失败；核对 Codex `CHAT2RESPONSES_API_KEY` 与网关 key 完全一致；若是环境变量变更则重启/重建容器 |
+| 携带任意/错误 `Authorization` 仍返回 200，或未携带 `Authorization` 也能调用 | 设计如此：下游免鉴权，Authorization 头与旧 `server.api_keys` 一律忽略、不校验 | 无需配置下游 key（旧配置里的 `api_keys` 可删除）；如需访问控制，请在反向代理/API 网关/VPN/网络层实现，并限制 18080 的暴露面 |
 | `404 model_not_found` | 请求的 `model` 不是任何 `models[].name`（大小写/空格/拼写）；新模型保存后尚未被热重载（约 1 秒内）或配置无效仍保留旧模型列表 | 核对 YAML 与网关日志中的热重载错误；等待后再试；用 `GET /v1/models` 核对当前可用模型名 |
 | 其他 `404`（`/v1/responses/compact`、`GET /v1/responses/{id}` 等） | 这些端点/语义未实现；或客户端 `base_url` 少了 `/v1` 导致打错路径 | 属于已知边界；核对 `base_url` 必须带 `/v1` |
 | `400 invalid_json` / `400 invalid_request` | 请求体不是合法 JSON；非对象请求体；请求转换不合法（不支持 input item/content part/tool 类型、`previous_response_id`/`conversation` 非空、`background: true`、重复工具、`tool_choice` 指向未知或被丢弃工具等） | 看错误 JSON 的 `code`/`param`/`message`；减少不支持的输入或内置工具 |
@@ -366,7 +365,7 @@ docker compose up -d --no-build
 | HTTP 200，但流中出现 `response.failed` | 流已开始后上游中断、流内 error、或超过 `idle_timeout_sec` | 查看网关日志定位渠道与错误码；调大 `idle_timeout_sec`；重试由客户端发起（网关不会续传或换渠道） |
 | `500 internal_error` | 未预期的内部错误 | 查看网关错误日志（日志保留堆栈，但响应不泄漏堆栈/密钥）；必要时带上请求时间、模型与日志片段反馈，但不要粘贴密钥 |
 | 容器内访问不到宿主机上的上游 | 在 `base_url` 里写了容器内的 `127.0.0.1`，或宿主机防火墙拦截 | 改用 `host.docker.internal` / 宿主机网桥 IP / 局域网 IP；Linux 追加 `extra_hosts: ["host.docker.internal:host-gateway"]`；按 5.2 节用 Node `fetch` 从容器内验证 |
-| 启动或保存后提示未知字段/配置校验失败 | YAML 拼写错误、字段放错层级，或违反唯一性/范围约束（`api_keys` 重复、`channel id` 重复、无启用渠道、非法超时等） | 对照 `config/config.example.yaml` 与 `src/config.ts` 修正；启动时失败需修好后重启；运行中保存后的热重载失败会保留旧配置，修好再保存即可生效；也可按第 3 节预先校验 |
+| 启动或保存后提示未知字段/配置校验失败 | YAML 拼写错误、字段放错层级，或违反唯一性/范围约束（模型名重复、`channel id` 重复、无启用渠道、非法超时、旧 `api_keys` 结构不合法等） | 对照 `config/config.example.yaml` 与 `src/config.ts` 修正；启动时失败需修好后重启；运行中保存后的热重载失败会保留旧配置，修好再保存即可生效；也可按第 3 节预先校验 |
 | `Permission denied` 读配置 | 宿主机文件对容器 uid 10001 不可读，或目录无进入权限 | 启动时需修权限后重启；运行中表现为热重载失败并保留旧配置，调整属主/权限（见第 6 节）后再次保存或等待下次检测即可 |
 | Windows 下挂载路径为空/权限异常 | Docker Desktop 文件共享、路径大小写或驱动器共享设置 | 在 Docker Desktop 设置中共享对应盘符/目录；用 `docker compose config` 确认解析后的宿主路径 |
 | 日志出现大量 token 级输出或缺少诊断信息 | `log_level` 设置不当；或把请求日志误当成逐 token 流式日志 | 调整 `server.log_level`；按请求耗时、渠道 id、错误 code 定位；不要把日志级别调到 DEBUG 长期运行 |

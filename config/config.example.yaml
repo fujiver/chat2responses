@@ -9,10 +9,8 @@ server:
   host: "0.0.0.0"
   port: 18080
   log_level: "INFO"
-  # 下游调用方（例如 Codex 的 env_key）使用的 Bearer API Key；至少一个，key/name 不能重复。
-  api_keys:
-    - name: "codex-local"
-      key: "sk-local-change-me"
+  # 下游调用无需鉴权：无需配置 api_keys；请求携带任何 Authorization 头都会忽略、不校验。
+  # 为兼容旧配置，若仍保留 api_keys 字段也会被接受，但不会生效。
 
 models:
   # 模型名 = Codex 请求体里的 "model"，也是 /v1/models 返回的模型名。

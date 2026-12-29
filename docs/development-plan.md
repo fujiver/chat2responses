@@ -25,7 +25,7 @@
 | 测试 | Vitest 5；本地 Node HTTP mock 上游；真实 Codex CLI E2E（独立 TS runner） |
 | 上游协议 | 以 OpenAI Chat Completions 兼容协议为主；不直接实现 Anthropic/Gemini 原生协议 |
 | 下游兼容范围 | 根据下游工具 **Codex** 的实际调用面裁剪（见第 2、3 节） |
-| 下游鉴权 | `Authorization: Bearer <key>`，key 列表在 YAML；不支持上游密钥透传 |
+| 下游鉴权 | **不需要**：不要求 `Authorization`/API Key；客户端携带任意 `Authorization` 或旧 `api_keys` 一律忽略、不校验；上游渠道仍使用各自 `api_key` |
 | 配置生效 | **YAML 热重载**（需求追加）：监听挂载的配置文件，有效变更原子生效，在途请求/流不中断；无效配置保留旧配置；`server.host/port` 变更需重启 |
 | 路由与容错 | 优先级分组 + 同组平滑加权轮询 + **首条可见增量之前**故障转移；已开始下发后不中途换渠道 |
 | 部署形态 | 单机 Docker Compose；不引入 Redis/Postgres；网关无跨请求持久状态 |
@@ -101,7 +101,7 @@
 - 请求字段：`instructions`、`tool_choice`（字符串或指定 function/custom）、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`text.format`（text/json_object/json_schema）；忽略 `reasoning`/`store`/`include`/`metadata` 等非 Chat 字段。
 - 响应：SSE 文本、reasoning summary、function_call、custom_tool_call 的 added/delta/done；`response.created`/`in_progress`/`completed`/`failed`；同步 JSON 响应对象与流式 `completed.response` 同构；usage（prompt/completion/total/cached/reasoning，缺失为零值结构）。
 - 工具输出 id 前缀 `msg_`/`rs_`/`fc_`/`ctc_`，调用关联 id 为 `call_...`；namespace 用 `namespace` 字段还原。
-- 鉴权、统一错误 envelope、单 YAML 配置、Docker Compose 部署。
+- 下游免鉴权（任意 Authorization/api_keys 忽略）、统一错误 envelope、单 YAML 配置、Docker Compose 部署。
 
 ### 3.2 明确不支持（v1）
 
@@ -116,11 +116,10 @@
 
 ```text
 Codex / 任意 Responses 客户端
-        │  Authorization: Bearer <gateway key>
         │  POST /v1/responses (JSON；stream=true 时期望 SSE)
         ▼
 ┌──────────────────────── Fastify (src/app.ts) ─────────────────────────┐
-│ onRequest 鉴权 → JSON body → translateRequest → RequestPlan             │
+│ JSON body → translateRequest → RequestPlan（不校验下游 Authorization）   │
 │   ▼                                                                    │
 │ UpstreamClient.open(plan) ── Router.candidates(model) ── 优先级+SWRR   │
 │   │  逐个渠道尝试：建连/首字前失败 → 下一候选（每渠道一次）              │
@@ -146,7 +145,7 @@ OpenAI Chat Completions 兼容上游渠道（同一模型可有多个优先级/�
 | `src/protocol/stream.ts` | Chat chunk 流 → Responses SSE 事件 / `collectResponse` |
 | `src/router.ts` | 优先级分组 + 平滑加权轮询候选排序 |
 | `src/upstream.ts` | undici 上游请求、Chat SSE 增量解析、超时、首字前故障转移 |
-| `src/app.ts` | Fastify 应用工厂、鉴权、路由、SSE 管线、错误与日志 |
+| `src/app.ts` | Fastify 应用工厂、路由、SSE 管线、错误与日志（不校验下游 Authorization） |
 | `src/index.ts` | CLI `--config PATH`、启动与优雅关闭 |
 
 设计要点：
@@ -163,13 +162,13 @@ OpenAI Chat Completions 兼容上游渠道（同一模型可有多个优先级/�
 
 ## 5. 公开 API 契约
 
-| 方法与路径 | 鉴权 | 说明 |
+| 方法与路径 | 下游鉴权 | 说明 |
 | --- | --- | --- |
-| `POST /v1/responses` | Bearer | 主端点；Responses JSON；`stream` 缺省 false |
-| `GET /v1/models` | Bearer | 配置的模型列表 |
+| `POST /v1/responses` | 不需要 | 主端点；Responses JSON；`stream` 缺省 false；Authorization 被忽略 |
+| `GET /v1/models` | 不需要 | 配置的模型列表；Authorization 被忽略 |
 | `GET /healthz` | 否 | 存活检查 |
 
-错误统一为 `{"error":{"message","type","param","code"}}`。状态码：400 请求/转换不合法（含 `invalid_json`、`invalid_request`、`duplicate_tool`）或上游拒绝请求；401 网关 API Key 无效；404 模型未配置或上游模型不存在；429 所有可用渠道均因限流失败；502 上游失败/鉴权失败/不可用；503 无可用渠道（`no_channel_available`）；504 上游超时；500 未预期内部错误。SSE 开始后发生的上游错误 HTTP 状态仍为 200，只以唯一的 `response.failed` 结束。
+错误统一为 `{"error":{"message","type","param","code"}}`。网关不产生 401。状态码：400 请求/转换不合法（含 `invalid_json`、`invalid_request`、`duplicate_tool`）或上游拒绝请求；404 模型未配置或上游模型不存在；429 所有可用渠道均因限流失败；502 上游失败/鉴权失败/不可用；503 无可用渠道（`no_channel_available`）；504 上游超时；500 未预期内部错误。SSE 开始后发生的上游错误 HTTP 状态仍为 200，只以唯一的 `response.failed` 结束。
 
 SSE 事件集合：`response.created`、`response.in_progress`、文本 `output_text.delta/done`、推理 `reasoning_summary_*`、工具 `function_call_arguments_*` / `custom_tool_call_input_*`、`output_item.added/done`、`content_part.added/done`，最终唯一 `response.completed` 或 `response.failed`。所有事件含 `type` 和递增 `sequence_number`。
 
@@ -206,8 +205,6 @@ server:
   host: "0.0.0.0"
   port: 18080
   log_level: "INFO"
-  api_keys:
-    - {name: "codex-local", key: "..."}
 models:
   - name: "gpt-5.1-codex-mini"
     channels:
@@ -230,9 +227,9 @@ models:
         extra_body: {}
 ```
 
-校验规则（zod strict）：顶层/模型/渠道未知字段报错；模型名唯一；同模型 channel id 唯一；至少一个 enabled 渠道；api key 的 name/key 唯一且非空；`base_url` 必须 `http(s)://` 且带 host；`priority>=0`、`weight>=1`、三个超时 >0；`extra_body` 不能覆盖协议受控字段；`${VAR}` 缺失、文件不可读/YAML 语法错误/校验错误都让启动失败并打印定位。`host`/`port`/`log_level` 均来自 YAML；配置目录只读挂载。
+校验规则（zod strict）：顶层/模型/渠道未知字段报错；模型名唯一；同模型 channel id 唯一；至少一个 enabled 渠道；旧式 `server.api_keys` 可省略，若保留则仅按 `{name,key}` 数组校验后忽略、不参与鉴权（示例已不含该字段）；`base_url` 必须 `http(s)://` 且带 host；`priority>=0`、`weight>=1`、三个超时 >0；`extra_body` 不能覆盖协议受控字段；`${VAR}` 缺失、文件不可读/YAML 语法错误/校验错误都让启动失败并打印定位。`host`/`port`/`log_level` 均来自 YAML；配置目录只读挂载。
 
-热重载语义：`createApp` 以 YAML 路径启动时挂载文件监听（`fs.watchFile` 轮询，兼容 Docker 目录 bind mount；去抖 + 串行 reload）。有效变更后原子切换当前配置，`apiKeys`、`models`/`channels`、`logLevel` 等对新请求立即生效；在途请求/流继续使用已获取的 opened/旧快照完成，不中断。`server.host`/`server.port` 变更不重绑监听，只记录 warning，需重启容器。无效 YAML、校验失败或文件暂时不可读时记录错误、**保留旧配置**、进程不崩溃；修复保存后下一次变更可再次生效。`app.close()` 停止监听。监听间隔默认 500~1000ms，测试可注入 30~50ms。日志只记录成功/失败摘要，不输出密钥或完整配置。
+热重载语义：`createApp` 以 YAML 路径启动时挂载文件监听（`fs.watchFile` 轮询，兼容 Docker 目录 bind mount；去抖 + 串行 reload）。有效变更后原子切换当前配置，`models`/`channels`、`logLevel` 等对新请求立即生效（`api_keys` 字段已不参与鉴权）；在途请求/流继续使用已获取的 opened/旧快照完成，不中断。`server.host`/`server.port` 变更不重绑监听，只记录 warning，需重启容器。无效 YAML、校验失败或文件暂时不可读时记录错误、**保留旧配置**、进程不崩溃；修复保存后下一次变更可再次生效。`app.close()` 停止监听。监听间隔默认 500~1000ms，测试可注入 30~50ms。日志只记录成功/失败摘要，不输出密钥或完整配置。
 
 ## 8. 路由、故障转移、超时
 
@@ -247,7 +244,7 @@ models:
 
 ## 9. 安全与运维
 
-- 下游 Bearer 鉴权在读取 JSON 前完成；使用 `crypto.timingSafeEqual` 对全部 key 做等时比较；缺失/非法返回 401 + `WWW-Authenticate: Bearer`。
+- 下游**免鉴权**：不要求也不校验 `Authorization`/API Key，任意客户端凭据头一律忽略；旧配置的 `server.api_keys` 可保留但被忽略。网关没有内置访问控制，应只部署在本机/受信内网，公网或多租户场景必须在反向代理/API 网关/VPN 层做鉴权并限制 18080 的暴露面。
 - 不记录 Authorization、apiKey、messages/prompt、完整上游错误体；错误对下游不泄漏堆栈/密钥。
 - Fastify `bodyLimit` 至少 32 MiB，适配 Codex 大上下文；不启用 CORS、不暴露 API 文档页。
 - 容器多阶段构建只复制运行产物；非 root 运行（uid/gid 10001）；YAML 只读挂载；不需要 Docker socket。
@@ -261,9 +258,9 @@ models:
 | 层级 | 范围 | 方式 | 通过标准 |
 | --- | --- | --- | --- |
 | 类型检查与构建 | 全部 src/tests 类型、`tsc` 产 dist | `npm run typecheck`、`npm run build` | 无错误 |
-| 单元测试 | ToolRegistry、请求转换、流式状态机、非流式聚合、配置、路由/加权、上游 SSE/超时/转移、Fastify 鉴权与错误 | Vitest + 本地 Node HTTP mock/fake upstream | 全部通过；不访问公网 |
-| 集成测试 | 真实 Fastify 网关 + 真实 upstream/router/协议 + 本地 mock Chat SSE 上游 | Vitest + 真实 TCP | 覆盖端点、鉴权、文本/reasoning、function/custom/namespace 闭环、并行工具、优先级与首字前转移、流中失败、断开清理；与旧 55 项行为等价 |
-| 热重载 | 临时 YAML + 短轮询间隔启动真实网关；改 keys/models/channels、非法配置、修复后生效、在途长流不中断、关闭后停止监听 | 单测 + 集成测试（真实文件监听） | 有效变更对新请求生效、旧 key 失效/新 key 可用；无效配置保留旧配置；修复后恢复；在途流不失败；无悬挂 watcher |
+| 单元测试 | ToolRegistry、请求转换、流式状态机、非流式聚合、配置、路由/加权、上游 SSE/超时/转移、Fastify 免鉴权行为与错误 | Vitest + 本地 Node HTTP mock/fake upstream | 全部通过；不访问公网 |
+| 集成测试 | 真实 Fastify 网关 + 真实 upstream/router/协议 + 本地 mock Chat SSE 上游 | Vitest + 真实 TCP | 覆盖端点、免鉴权/忽略 Authorization 与旧 api_keys、文本/reasoning、function/custom/namespace 闭环、并行工具、优先级与首字前转移、流中失败、断开清理；与旧 55 项行为等价 |
+| 热重载 | 临时 YAML + 短轮询间隔启动真实网关；改 models/channels、非法配置、修复后生效、在途长流不中断、关闭后停止监听 | 单测 + 集成测试（真实文件监听） | 有效变更对新请求生效（任意/缺失 Authorization 仍被忽略）；无效配置保留旧配置；修复后恢复；在途流不失败；无悬挂 watcher |
 | 真实 Codex E2E | 临时 `CODEX_HOME` 的 Codex CLI 经网关与 mock Chat 上游：text、function_tool、namespace_tool、mixed；可选 custom_tool（code-mode `exec`） | `tests/e2e/runCodexE2e.ts`（tsx）+ Vitest 包装 | Codex 正常退出、最终文本符合预期、mock 收到正确 Chat 请求与工具结果；不碰真实 `~/.codex` |
 | Docker | `docker compose build/up`、只读 YAML 挂载、healthz、真实 Codex 经容器网关 text + 工具闭环 | Compose + E2E runner `--gateway-url` 外部模式 | 镜像构建成功、容器 healthy、外部模式 E2E 通过、日志无密钥 |
 | 迁移收尾 | 删除 Python 运行代码、测试、配置、虚拟环境；文档/命令/脚本一致 | 人工检查 + 全量复跑 | 仓库只保留 TS/Node 实现与相关文档，无失效引用 |
@@ -285,7 +282,7 @@ E2E 的 Codex 可通过 `--codex-bin`/`CODEX_BIN` 指定（本机不在 PATH）�
 | 1 | `ts-protocol-request` | Responses→RequestPlan（消息/工具/历史/JSON schema/校验/错误） | `src/protocol/request.ts`、`tests/unit/request.test.ts`、`tests/unit/toolRegistry.test.ts` |
 | 2 | `ts-protocol-stream` | ChatChunk 流→Responses SSE；文本/推理/function/custom；collectResponse | `src/protocol/stream.ts`、`tests/unit/stream.test.ts` |
 | 3 | `ts-upstream-routing` | undici 上游客户端、惰性 SSE 解析、超时、首字前转移；优先级 + SWRR 路由 | `src/router.ts`、`src/upstream.ts`、`tests/unit/router.test.ts`、`tests/unit/upstream.test.ts` |
-| 4 | `ts-api-runtime` | Fastify 应用工厂、鉴权、SSE pipeline、错误/日志、models/healthz、CLI、应用生命周期、**YAML 热重载监听与运行时切换** | `src/app.ts`、`src/configWatcher.ts`（可选）、`src/index.ts`、`tests/unit/app.test.ts` |
+| 4 | `ts-api-runtime` | Fastify 应用工厂、免鉴权路由、SSE pipeline、错误/日志、models/healthz、CLI、应用生命周期、**YAML 热重载监听与运行时切换** | `src/app.ts`、`src/configWatcher.ts`（可选）、`src/index.ts`、`tests/unit/app.test.ts` |
 | 5 | `ts-integration-tests` | TS mock Chat 上游、SSE/配置辅助、集成测试（端点/流式/工具循环/容错/断开/**热重载**） | `tests/helpers/**`、`tests/integration/**` |
 | 6 | `ts-e2e-codex` | TS mock 上游与真实 Codex runner、custom_tool 场景、Docker 外部模式支持、E2E README | `tests/e2e/**` |
 | 7 | `ts-devops-docs` | Node Dockerfile、Compose、.dockerignore、README、部署与 Codex 文档 | `Dockerfile`、`.dockerignore`、`compose.yaml`、`README.md`、`docs/deployment.md`、`docs/codex-setup.md` |
@@ -327,7 +324,7 @@ E2E 的 Codex 可通过 `--codex-bin`/`CODEX_BIN` 指定（本机不在 PATH）�
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
 | Node/TS 流式实现细节（Readable 背压、Fastify hijack、undici body 取消） | 半截流、连接泄漏、客户端断开处理错误 | 契约明确 pipeline 与惰性解析；集成测试覆盖断开/流中错误；真实 Codex/Docker 端到端复核 |
-| 鉴权等时比较在长度不同时提前返回 | 理论上的 key 长度侧信道 | 契约要求对全部 key 用 timingSafeEqual（可先 hash 或等长处理）；单测覆盖多 key/不同长度 |
+| 下游免鉴权带来的暴露风险 | 任何能访问 18080 的客户端都可调用模型网关、消耗上游配额 | 仅绑定本机/受信网络；公网或多租户部署在反向代理/API 网关/VPN 层做鉴权并限制来源；文档与 Compose 注释明确提示 |
 | Codex 版本差异（新字段/事件/工具类型、namespace 工具可能不出现） | 兼容面变化/E2E skip | 请求侧容忍未知顶层字段；响应按实测事件；E2E 在缺少 namespace/custom 工具时清晰 skip；保留 direct-mock 验证记录 |
 | custom 工具经 Chat 包装后的真实模型表现 | 上游模型不理解 `{"input": ...}` 包装或 freeform 内容 | 包装 schema 固定并在契约/文档说明；本地 mock 验证映射；真实模型效果取决于上游，需实际渠道验收 |
 | 远程压缩/长会话 | Codex 可能调用未实现的 `/responses/compact` | v1 不实现，触发时 404；E2E/文档标注未验证及前置条件，后续按需扩展 |
@@ -343,8 +340,9 @@ E2E 的 Codex 可通过 `--codex-bin`/`CODEX_BIN` 指定（本机不在 PATH）�
 
 - **实现状态**：已完全切换为 TypeScript + Node.js。运行时为 Fastify 5.12.10 + undici 8.14.1 + zod 4.6.7 + yaml 2.9.1；TypeScript 5.9.3（strict，ESM/NodeNext）；测试为 Vitest 5.1.2。本机开发运行时为 Node 27.0.0-alpha.0.5.0，Docker 运行时为 `node:24-slim`（Node v24.24.0）。Python 实现、18 个 Python 测试文件、`pyproject.toml`、`.venv`、pytest/ruff 缓存与 `.research` 研究文件均已删除；最终仓库只保留 TS/Node 实现与文档。
 - **静态验证**：`npm run typecheck` exit 0；`npm run build` exit 0，生成 `dist/index.js` 等产物。
-- **测试结果**：在删除 Python 残留后的干净工作区以 `CODEX_BIN` 指向本机 Codex 0.180.0-alpha.5.1 运行 `npx vitest run`：**14 个测试文件、565 项全部通过，0 失败、0 跳过**（用时 45.21s）。构成为：单元 500 项（请求转换 297、ToolRegistry 21、流式转换 36、路由 12、上游客户端 65、Fastify 运行时/热重载/CLI 69）+ 集成 60 项（含热重载 5 项）+ 真实 Codex E2E 5 项；无 Codex 时 E2E 自动 skip，其余 560 项仍通过。**端口统一为 18080 后再次验证**：`tests/unit` + `tests/integration` 共 13 个文件、**560 项通过**（5.18s）；`tests/e2e/codex.e2e.test.ts` **5 项通过**（76.36s）。期间一次与测试并行混跑时单个 E2E 外部场景触发了 240s 超时保护，单独重跑 5 项全部通过，判断为外部 Codex CLI 的瞬时挂起而非端口/代码问题。
-- **热重载验证**：单元测试 6 项 + 集成测试 5 项（真实临时 YAML、短轮询间隔）通过：修改 `api_keys`/`models`/`channels` 后旧 key 401、新 key 可用、`/v1/models` 更新、新请求走新渠道；非法 YAML 与 schema 校验失败时保留旧配置，修复后自动生效；在途慢速长流在重载期间完整完成；`app.close()` 后 watcher 停止。真实 Docker 容器内额外验证：修改挂载的 `config/config.yaml` 保存后，无需重启即出现 `config.reload ok generation=2 models=2 channels=2`，新 key 返回 200、旧 key 返回 401、`/v1/models` 立即列出两个模型。
-- **Docker 验证**：`docker compose build` 成功构建 `chat2responses:local`（Node 24 多阶段、非 root、仅生产依赖）；端口统一为 **18080** 后，用默认 `docker compose up -d --build`（端口映射 `18080:18080`，无需 override）启动，容器以只读挂载 `./config` 运行并达到 `healthy`，`GET http://127.0.0.1:18080/healthz` 返回 `{"status":"ok"}`；`docker compose config` 静态校验通过。容器日志扫描未出现网关 key、上游 key 或 `Authorization`。
-- **真实 Codex + Docker E2E**：经 `http://127.0.0.1:18080` 的容器网关以外部模式运行 `tests/e2e/runCodexE2e.ts`，`text`、`function_tool`、`namespace_tool`、`mixed` 四个场景全部 PASS；以 `deepseek-flash` + `--model-catalog C:/Users/Administrator/.codex/models.json` 运行 `custom_tool`（Codex code-mode custom `exec`）也 PASS（2 轮请求，最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。随后不重启容器修改挂载 YAML 轮换网关 key，约 1 秒内新 key 返回 200、旧 key 返回 401、`/v1/models` 正常列出两个模型，日志出现 `config.reload ok generation=2 ...`。本地模式 5 个场景同样全部 PASS。
+- **测试结果**：需求调整为“下游免鉴权”后，`npm run typecheck`、`npm run build` 通过；`tests/unit` + `tests/integration` 共 13 个文件、**562 项全部通过**（0 失败、0 跳过，约 5.2s），构成为单元 502 项（请求转换 297、ToolRegistry 21、流式转换 36、路由 12、上游客户端 65、Fastify 运行时/热重载/CLI 71）+ 集成 60 项（含热重载 5 项）；真实 Codex E2E `tests/e2e/codex.e2e.test.ts` **5 项全部通过**（含 `custom_tool`，5 个场景均在真实网关 + 真实 Codex 0.180.0-alpha.5.1 下通过）。在删除 Python 残留后的迁移验证中曾以 `CODEX_BIN` 全量运行 565 项通过；E2E 无 Codex 时自动 skip，其余测试仍全部通过。
+- **免鉴权验证**：单元与集成测试覆盖“无 Authorization、错误 Bearer、Basic/Token、空 Bearer、带空格的任意值”均不返回 401，`/v1/models` 与 `/v1/responses` 正常处理；旧式 `server.api_keys` 可加载但被忽略；携带任意 Authorization 的重载后请求同样被忽略。真实容器验证：不带 Authorization、错误 Bearer、Basic、空 Bearer、任意 Bearer 访问 `/v1/models` 均返回 200；不带 Authorization 与带错误 Bearer 的 `/v1/responses` 均返回 200（`E2E_TEXT_OK`）。
+- **热重载验证**：单元测试 6 项 + 集成测试 5 项（真实临时 YAML、短轮询间隔）通过：修改 `models`/`channels` 后新请求走新渠道、`/v1/models` 更新，任意/缺失 Authorization 仍被忽略；非法 YAML 与 schema 校验失败时保留旧配置，修复后自动生效；在途慢速长流在重载期间完整完成；`app.close()` 后 watcher 停止。真实 Docker 容器内额外验证：修改挂载的 `config/config.yaml` 新增 `reloaded-model` 后无需重启，无 Authorization 的 `GET /v1/models` 立即列出 3 个模型，日志出现 `config.reload ok generation=2 models=3 channels=3`。
+- **Docker 验证**：`docker compose build` 成功构建 `chat2responses:local`（Node 24 多阶段、非 root、仅生产依赖，runtime 镜像不含 config）；容器以只读挂载 `./config` 启动并达到 `healthy`。验证时宿主机 `18080` 被一个仍在运行的旧版 `node dist/index.js` 进程占用（不是本次启动，未终止），因此用临时 Compose override 将宿主端口发布为 `28080`（容器内仍监听 18080，`compose.yaml` 默认仍为 `18080:18080`），`GET http://127.0.0.1:28080/healthz` 返回 `{"status":"ok"}`。容器日志扫描未出现占位 Authorization、上游 key。
+- **真实 Codex + Docker E2E**：经 `http://127.0.0.1:28080` 的容器网关以外部模式运行 `tests/e2e/runCodexE2e.ts`（未传 `--gateway-api-key`，网关配置也没有 api_keys，Codex 仍会发送占位 Authorization），`text`、`function_tool`、`namespace_tool`、`mixed` 四个场景全部 PASS；以 `deepseek-flash` + `--model-catalog C:/Users/Administrator/.codex/models.json` 运行 `custom_tool`（Codex code-mode custom `exec`）也 PASS（2 轮请求，最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。本地模式 5 个场景同样全部 PASS。
 - **待人工确认的边界**：本机 Docker Hub 直连受限且默认镜像站 `docker.aityp.com` 返回 401，验证时从可用镜像站拉取 `node:24-slim` 后打标准标签完成构建；Dockerfile/Compose 未写死私有镜像，目标环境可按 docs/deployment.md 配置 npm 源或导入镜像。远程压缩、`response.incomplete`、真实上游模型对 custom 包装与 `reasoning_field` 的适配仍按第 13 节作为已知边界，由真实渠道验收。

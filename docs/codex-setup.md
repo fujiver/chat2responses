@@ -7,8 +7,8 @@
 1. 网关已启动并监听 `http://127.0.0.1:18080`（本地 Node：`npm ci && npm run build && npm start`；或 Docker：`docker compose up -d --build`，详见 [README](../README.md)）。可用 `curl -s http://127.0.0.1:18080/healthz` 确认。
    - 本地运行需 Node `^22.19.0`、`^24.0.0` 或 `>=26.0.0`（`package.json` engines，依赖约束的交集），推荐 Node 24 LTS（镜像使用 `node:24-slim`）。
 2. `config/config.yaml` 中已配置：
-   - 一个下游 key：`server.api_keys[].key`（Codex 通过 `Authorization: Bearer <key>` 使用）；
-   - 一个与 Codex `model` 同名的模型：`models[].name`，以及它的至少一个可用上游渠道。
+   - 一个与 Codex `model` 同名的模型：`models[].name`，以及它的至少一个可用上游渠道；
+   - 无需配置 `server.api_keys`：下游调用不需要鉴权，请求携带的 `Authorization`（无论正确、错误或缺失）一律不校验，旧配置中的 `api_keys` 也会被忽略。
 3. 本机有 Codex CLI / 桌面端，并使用 `wire_api = "responses"` 的 HTTP 配置。项目实测环境为 `codex-cli 0.180.0-alpha.5.1`；不同 Codex 版本可能新增字段或工具类型，行为以实际版本为准。
 
 示例 YAML（只列接入相关部分，完整字段见 [config/config.example.yaml](../config/config.example.yaml)，字段说明可参考 [src/config.ts](../src/config.ts)）：
@@ -18,9 +18,6 @@ server:
   host: "0.0.0.0"
   port: 18080
   log_level: "INFO"
-  api_keys:
-    - name: "codex-local"
-      key: "sk-local-change-me"        # 下游 key；Codex 的 CHAT2RESPONSES_API_KEY 用这个值
 
 models:
   - name: "gpt-5.1-codex-mini"          # Codex 请求里的 model 必须等于此值
@@ -72,26 +69,26 @@ wire_api = "responses"
 | `model_provider` | 指向下面定义的 provider 名 `chat2responses` |
 | `name` | provider 的显示名，可保持 `chat2responses` |
 | `base_url` | 网关地址的 `/v1` 前缀，**必须包含 `/v1`**；Codex 会在其后追加 `/responses`。网关不在本机或端口不是 18080 时替换为实际地址 |
-| `env_key` | Codex 读取该环境变量，并把其值作为 `Authorization: Bearer <value>` 发送；此处设为 `CHAT2RESPONSES_API_KEY`（变量名也可自定，但必须与启动 Codex 时实际设置的环境变量名一致） |
+| `env_key` | Codex 读取该环境变量，并把其值作为 `Authorization: Bearer <value>` 发送。网关不校验下游鉴权，因此**变量只需存在且非空，值可以是任意占位符**；此处设为 `CHAT2RESPONSES_API_KEY`（变量名也可自定，但必须与启动 Codex 时实际设置的环境变量名一致） |
 | `wire_api` | 必须为 `"responses"`，使 Codex 使用 Responses 协议（SSE） |
 
-## 3. 设置环境变量
+## 3. 设置 Codex 环境变量（任意非空占位值）
 
-`CHAT2RESPONSES_API_KEY` 的值必须等于 YAML `server.api_keys` 中某个 `key`（不是上游渠道的 api_key）。
+`CHAT2RESPONSES_API_KEY` 仅为满足 Codex provider 的 `env_key` 要求，值不会被网关校验，任意非空字符串即可（不要填真实上游密钥）。如果使用的 Codex 版本/配置允许省略 `env_key`，也可以不设置该变量。
 
 PowerShell（仅当前会话有效）：
 
 ```powershell
-$env:CHAT2RESPONSES_API_KEY = "sk-local-change-me"
+$env:CHAT2RESPONSES_API_KEY = "unused"
 ```
 
 bash / zsh：
 
 ```bash
-export CHAT2RESPONSES_API_KEY="sk-local-change-me"
+export CHAT2RESPONSES_API_KEY="unused"
 ```
 
-然后从同一终端/环境中启动 Codex。若修改了 `config/config.yaml` 的 key 或模型，保存后网关会在约 1 秒内自动热重载（无需重启或重建），新请求即使用新配置；在途请求/流继续使用旧配置快照完成。若改的是 `server.host` / `server.port`（其他字段照常生效）或 `${VAR}` 对应的环境变量值，仍需重启/重建网关。
+然后从同一终端/环境中启动 Codex。若修改了 `config/config.yaml` 的模型或上游渠道，保存后网关会在约 1 秒内自动热重载（无需重启或重建），新请求即使用新配置；在途请求/流继续使用旧配置快照完成。若改的是 `server.host` / `server.port`（其他字段照常生效）或 `${VAR}` 对应的环境变量值，仍需重启/重建网关。
 
 ## 4. 模型名与上游映射
 
@@ -145,22 +142,16 @@ export CHAT2RESPONSES_API_KEY="sk-local-change-me"
 
 若希望减少此类告警，可把 `models[].name` 设为 Codex 认识的模型名（示例中的 `gpt-5.1-codex-mini`），实际上游模型通过 `upstream_model` 映射。若要在 Codex 中启用 `custom` 工具（如 `exec`），则可能需要通过本地模型目录/`model_catalog_json` 提供相应模型元数据（E2E runner 用 `--model-catalog` 实现），具体以 Codex 版本为准；元数据告警本身与网关 4xx/5xx 错误无关。
 
-### 7.2 401 invalid_api_key
+### 7.2 携带任意 Authorization / api_key 会发生什么
 
-- 检查启动 Codex 的进程/终端里 `CHAT2RESPONSES_API_KEY` 是否已设置，且值与当前 `config/config.yaml` 的 `server.api_keys[].key` **逐字符一致**（注意首尾没有多余空格、不是上游渠道 key）。
-- 修改 YAML 后是否已保存且热重载成功（约 1 秒后生效；若 YAML 无效或变量缺失，网关会保留旧配置并记录错误，新 key 不会生效），以及容器是否挂载的是你编辑的那份 `config/config.yaml`。若改的是 `${VAR}` 对应的环境变量，需要重启/重建容器。
-- 用 curl 验证同一 key：
-
-  ```bash
-  curl -i -H "Authorization: Bearer <gateway key>" http://127.0.0.1:18080/v1/models
-  ```
-
-- 网关日志不会记录 key；不要通过日志排查 key 值本身。
+- 网关不会返回 `401 invalid_api_key`：不携带 `Authorization`、携带错误的 Bearer、Basic/Token 或任意字符串都会正常处理；旧 YAML 中的 `server.api_keys` 也不再校验。你在请求里传的 key 不会影响结果，也不会出现在网关日志中。
+- 若 Codex 报“缺少环境变量”之类错误，确认启动它的进程/终端里为 `config.toml` 中 `env_key` 指定的变量设置了任意非空值；这与网关配置无关。
+- 若修改 YAML 后模型列表/上游路由未变化，按第 7.3 节等待热重载并查看 `config.reload failed` 日志。
 
 ### 7.3 404 model_not_found
 
 - `config.toml` 的 `model` 必须与 YAML 中某个 `models[].name` 完全一致（区分大小写，注意前后空格）。
-- 修改 YAML 并保存后等待热重载生效（无需重启），并用 `GET /v1/models`（带网关 key）核对当前可用模型名；若网关日志显示热重载失败，先修正配置再保存。
+- 修改 YAML 并保存后等待热重载生效（无需重启），并用 `GET /v1/models` 核对当前可用模型名；若网关日志显示热重载失败，先修正配置再保存。
 - 若 `/responses` 本身返回 404，检查 `base_url` 是否包含 `/v1`，以及 Codex 是否真的把请求发到了网关（而不是旧配置中的其他地址）。
 
 ### 7.4 400 / 429 / 502 / 503 / 504
@@ -196,13 +187,13 @@ Chat Completions 的工具协议只有 `function` 类型（参数是 JSON Schema
 
 ## 8. 接入验证与 E2E（TypeScript）
 
-以下命令用于接入验证；文档编写阶段未执行真实 Codex E2E，由整合/部署阶段（lead）最终验证。
+以下命令用于接入验证；真实 Codex E2E 已由本次交付验证（结果见 [development-plan.md](development-plan.md) 第 14 节）。
 
-先确认网关与鉴权正常：
+先确认网关与模型列表正常（无需 Authorization）：
 
 ```bash
 curl -s http://127.0.0.1:18080/healthz
-curl -s -H "Authorization: Bearer <网关 key>" http://127.0.0.1:18080/v1/models
+curl -s http://127.0.0.1:18080/v1/models
 ```
 
 真实 Codex 端到端测试由 TypeScript runner `tests/e2e/runCodexE2e.ts` 提供，直接以 `tsx` 运行（无需虚拟环境或 Python）：
@@ -227,12 +218,11 @@ npm run test:e2e
 
 - 场景可选 `text`（默认）| `function_tool` | `namespace_tool` | `mixed` | `custom_tool`。`namespace_tool` / `custom_tool` 在当前 Codex 未提供对应工具时会打印 `SKIP` 并正常退出；`custom_tool` 需配合 `--model-catalog`（写入临时 `config.toml` 的 `model_catalog_json`）与匹配的 `--model` 让 Codex 发出 custom 工具（如 `exec`）。
 - 本地模式不会访问真实 `~/.codex`；找不到 Codex CLI 时打印 `SKIP` 并以 0 退出，失败时退出 1 并保留诊断信息。
-- 外部网关模式（如验证 Docker Compose 网关）使用 `--gateway-url`（另可传 `--gateway-api-key`、`--mock-api-key`、`--model`）：
+- 外部网关模式（如验证 Docker Compose 网关）使用 `--gateway-url`（另可传 `--mock-api-key`、`--model`；`--gateway-api-key` 仅为兼容保留、不会被网关校验）：
 
   ```powershell
   npx tsx tests/e2e/runCodexE2e.ts `
     --gateway-url http://127.0.0.1:18080 `
-    --gateway-api-key "<网关 key>" `
     --model "<YAML 中的模型名>" `
     --scenario function_tool
   ```

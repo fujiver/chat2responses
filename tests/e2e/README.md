@@ -60,7 +60,8 @@ runner 会：
 4. 写 `<temp>/codex_home/config.toml`：
    `wire_api = "responses"`、`base_url = http://127.0.0.1:<port>/v1`、
    `env_key = "GATEWAY_API_KEY"`（默认值，可用 `--gateway-env-key` 改），
-   并把网关 key 只注入 Codex 子进程的环境变量；
+   并把任意非空占位值（由 `--gateway-api-key` 提供，默认 `sk-local-change-me`）只注入 Codex 子进程的环境变量；
+   **网关不校验 Authorization，这个值不需要与 YAML 中任何字段对应**（临时 YAML 里仍可保留旧式 `api_keys`，仅用于覆盖“被忽略”的兼容行为）；
 5. 运行：
 
    ```
@@ -92,8 +93,8 @@ $env:CODEX_BIN = "C:\Users\Administrator\AppData\Local\OpenAI\Codex\bin\d4f3af0a
 | `--model MODEL` | `gpt-5.1-codex-mini` | 传给 `codex -m` 和临时网关 YAML 的模型名 |
 | `--model-catalog PATH` | 无 | 写入临时 `config.toml` 的 `model_catalog_json`（用于 custom 工具） |
 | `--codex-bin PATH` | 无 | Codex 可执行文件 |
-| `--gateway-api-key KEY` | `$E2E_GATEWAY_API_KEY` 或 `sk-local-change-me` | 下游 Bearer key，写进临时网关 YAML 和 Codex 环境变量 |
-| `--gateway-env-key NAME` | `GATEWAY_API_KEY` | Codex 读取网关 key 的环境变量名 |
+| `--gateway-api-key KEY` | `$E2E_GATEWAY_API_KEY` 或 `sk-local-change-me` | 仅作为占位值注入 Codex 环境变量（并写入临时 YAML 的旧式 `api_keys` 以验证其被忽略）；网关不校验；可省略 |
+| `--gateway-env-key NAME` | `GATEWAY_API_KEY` | Codex 读取占位 Authorization 环境变量的名字 |
 | `--mock-api-key KEY` | `sk-mock-upstream-key` | mock 要求的 key，同时写进临时网关渠道配置 |
 | `--mock-host HOST` | 本地 `127.0.0.1`；外部模式 `0.0.0.0` | mock 绑定地址 |
 | `--mock-port PORT` | 本地空闲端口；外部模式 `18090` | mock 绑定端口 |
@@ -142,7 +143,6 @@ E2E_CUSTOM_OK
 $env:CODEX_BIN = "C:\Users\Administrator\AppData\Local\OpenAI\Codex\bin\d4f3af0af09861c7\codex.exe"
 npx tsx tests/e2e/runCodexE2e.ts `
     --gateway-url http://127.0.0.1:18080 `
-    --gateway-api-key sk-local-change-me `
     --scenario function_tool
 ```
 
@@ -152,7 +152,7 @@ npx tsx tests/e2e/runCodexE2e.ts `
   - Docker Desktop（Windows / macOS）：`http://host.docker.internal:18090/v1`
   - Linux bridge 网络：`http://172.17.0.1:18090/v1`（或宿主机局域网 IP）
 - 网关该渠道的 `api_key` 必须与 `--mock-api-key`（默认 `sk-mock-upstream-key`）一致；
-- 网关 `server.api_keys` 中必须有与 `--gateway-api-key` 匹配的 key；
+- 网关不校验下游 `Authorization`；即使不传 `--gateway-api-key`，Codex 也会带一个默认占位值，网关照常处理；
 - 宿主机的网关端口要发布到 `--gateway-url` 指向的地址（compose 默认映射到宿主机 `18080`）；
 - 宿主机防火墙需允许容器访问 mock 端口；若网关容器跑在 `network_mode: host` 等特殊网络，请相应调整 `--mock-host` / `--mock-port` 和渠道地址。
 
@@ -213,6 +213,6 @@ runner 对记录的 Chat 请求检查（失败即退出码 1）：
 - 每个工具都是合法的 Chat `function` 工具，没有残留 `namespace` 字段，扁平化后的名称符合 `^[A-Za-z0-9_-]{1,64}$`；
 - assistant `tool_calls` 的 `id` 与后续 `role=tool` 的 `tool_call_id` 匹配，工具名在声明的工具列表内，`arguments` 是字符串；
 - 场景要求的工具调用轮次与最终文本；`custom_tool` 额外要求 `role=tool` content 是纯文本（不是 JSON part 数组）且含 `E2E_CUSTOM_OK`；
-- 本地模式下网关日志不得包含网关 API key 或 mock 渠道 key。
+- 本地模式下网关日志不得包含 Codex 携带的占位 Authorization 值或 mock 上游渠道 key。
 
 失败时 runner 打印诊断并保留临时目录（`[runner] temp dir kept for diagnostics: ...`），内容包括：Codex stdout/stderr 末尾、mock 日志末尾、网关日志末尾、mock 记录的请求数量与每条请求的 `action` / roles / note、`codex_stdout.txt` / `codex_stderr.txt` 末尾。成功时可加 `--keep-temp` 保留临时目录做检查（`codex_home/config.toml`、`gateway.yaml`、`mock_chat_requests.jsonl`、日志等）。

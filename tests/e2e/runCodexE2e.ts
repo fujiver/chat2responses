@@ -1022,9 +1022,10 @@ Options:
   --gateway-url URL        use an already running gateway at this base URL
                            (only the mock upstream is started; mock defaults to
                            0.0.0.0:18090 and must be reachable from the gateway)
-  --gateway-api-key KEY    downstream Bearer key (default: $E2E_GATEWAY_API_KEY
-                           or sk-local-change-me)
-  --gateway-env-key NAME   env var Codex reads the gateway key from (default: GATEWAY_API_KEY)
+  --gateway-api-key KEY    placeholder injected into Codex's env and the temp YAML's
+                           legacy api_keys; the gateway does not validate it
+                           (default: $E2E_GATEWAY_API_KEY or sk-local-change-me)
+  --gateway-env-key NAME   env var Codex reads that placeholder from (default: GATEWAY_API_KEY)
   --model MODEL            model name passed to Codex and the temp gateway config
                            (default: ${DEFAULT_MODEL})
   --model-catalog PATH     write model_catalog_json = PATH into the temp

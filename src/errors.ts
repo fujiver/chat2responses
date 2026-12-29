@@ -51,16 +51,6 @@ export class GatewayError extends Error {
   }
 }
 
-export class AuthenticationError extends GatewayError {
-  constructor(message = "Invalid or missing API key.") {
-    super(message, {
-      statusCode: 401,
-      code: "invalid_api_key",
-      errorType: "authentication_error",
-    });
-  }
-}
-
 export class ModelNotFoundError extends GatewayError {
   readonly model: string;
 

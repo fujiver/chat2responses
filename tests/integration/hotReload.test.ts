@@ -18,7 +18,6 @@ import {
 import {
   DEFAULT_MODEL,
   Gateway,
-  assertErrorEnvelope,
   buildConfig,
   makeChannel,
   makeRequest,
@@ -112,7 +111,7 @@ async function responseText(gateway: Gateway, headers: Record<string, string>, m
 }
 
 describe("YAML hot reload", () => {
-  it("reloads channels, models and API keys for new requests", async () => {
+  it("reloads channels and models for new requests, ignoring Authorization headers", async () => {
     const mockA = await startMockUpstream(textScenario("FROM_A"));
     const mockB = await startMockUpstream(textScenario("FROM_B"));
     const oldAuth = { Authorization: `Bearer ${OLD_KEY}` };
@@ -128,8 +127,6 @@ describe("YAML hot reload", () => {
     expect(initialModels.status, initialModels.text).toBe(200);
     expect(initialModels.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
     expect(await responseText(gw, oldAuth)).toBe("FROM_A");
-    const requestsToA = mockA.snapshot().length;
-
     await rewriteConfig(gw.configPath, {
       apiKey: NEW_KEY,
       models: [
@@ -138,18 +135,19 @@ describe("YAML hot reload", () => {
       ],
     });
 
-    await waitFor("new key to route to mock B", async () => (await responseText(gw, newAuth)) === "FROM_B");
+    await waitFor("reloaded channel to serve mock B", async () => (await responseText(gw, newAuth)) === "FROM_B");
+    const requestsToAAtReload = mockA.snapshot().length;
 
-    // The removed key is no longer accepted anywhere.
-    const oldModels = await gw.get("/v1/models", { headers: oldAuth });
-    assertErrorEnvelope(oldModels, 401, { code: "invalid_api_key", errorType: "authentication_error" });
-    const oldPost = await gw.post("/v1/responses", makeRequest("hi"), { headers: oldAuth });
-    assertErrorEnvelope(oldPost, 401, { code: "invalid_api_key", errorType: "authentication_error" });
-
-    // New key and the new models list are active.
-    const newModels = await gw.get("/v1/models", { headers: newAuth });
-    expect(newModels.status, newModels.text).toBe(200);
-    expect(newModels.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL, "reloaded-model"]);
+    // Authorization is never validated: missing, old, new or arbitrary headers
+    // all see the reloaded models list.
+    for (const headers of [{}, oldAuth, newAuth, { Authorization: "WaTeVer" }]) {
+      const models = await gw.get("/v1/models", { headers });
+      expect(models.status, models.text).toBe(200);
+      expect(models.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL, "reloaded-model"]);
+    }
+    const anonymousPost = await gw.post("/v1/responses", makeRequest("hi"), {});
+    expect(anonymousPost.status, anonymousPost.text).toBe(200);
+    expect(anonymousPost.json().output[0].content[0].text).toBe("FROM_B");
 
     const extra = await gw.post(
       "/v1/responses",
@@ -171,7 +169,7 @@ describe("YAML hot reload", () => {
     expect(terminal.data.response.output[0].content[0].text).toBe("FROM_B");
 
     // No request after the reload went to the old channel.
-    expect(mockA.snapshot()).toHaveLength(requestsToA);
+    expect(mockA.snapshot()).toHaveLength(requestsToAAtReload);
     expect(mockB.snapshot().length).toBeGreaterThanOrEqual(3);
   });
 
@@ -197,9 +195,10 @@ describe("YAML hot reload", () => {
       expect(models.status, models.text).toBe(200);
       expect(await responseText(gw, oldAuth)).toBe("FROM_A");
     }
-    // The would-be new key is not active while the file is invalid.
+    // The reloaded config has not taken effect while the file is invalid.
     const notYet = await gw.get("/v1/models", { headers: newAuth });
-    assertErrorEnvelope(notYet, 401, { code: "invalid_api_key", errorType: "authentication_error" });
+    expect(notYet.status, notYet.text).toBe(200);
+    expect(notYet.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
     expect(mockB.snapshot()).toEqual([]);
 
     // Fix the file: the watcher keeps polling and applies the new config.
@@ -209,8 +208,8 @@ describe("YAML hot reload", () => {
     });
     await waitFor("fixed config to take effect", async () => (await responseText(gw, newAuth)) === "FROM_B");
 
-    const oldPost = await gw.post("/v1/responses", makeRequest("hi"), { headers: oldAuth });
-    assertErrorEnvelope(oldPost, 401, { code: "invalid_api_key", errorType: "authentication_error" });
+    const modelsAfterFix = await gw.get("/v1/models", {});
+    expect(modelsAfterFix.status, modelsAfterFix.text).toBe(200);
     expect(mockB.snapshot().length).toBeGreaterThanOrEqual(1);
   });
 
@@ -239,7 +238,8 @@ describe("YAML hot reload", () => {
       expect(await responseText(gw, oldAuth)).toBe("FROM_A");
     }
     const notYet = await gw.get("/v1/models", { headers: newAuth });
-    assertErrorEnvelope(notYet, 401, { code: "invalid_api_key", errorType: "authentication_error" });
+    expect(notYet.status, notYet.text).toBe(200);
+    expect(notYet.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);
     expect(mockB.snapshot()).toEqual([]);
 
     await rewriteConfig(gw.configPath, {
@@ -247,6 +247,8 @@ describe("YAML hot reload", () => {
       channels: [makeChannel(mockB.baseUrl, { id: "b" })],
     });
     await waitFor("fixed config to take effect", async () => (await responseText(gw, newAuth)) === "FROM_B");
+    const modelsAfterFix = await gw.get("/v1/models", {});
+    expect(modelsAfterFix.status, modelsAfterFix.text).toBe(200);
     expect(mockB.snapshot().length).toBeGreaterThanOrEqual(1);
   });
 
@@ -281,14 +283,19 @@ describe("YAML hot reload", () => {
     expect(await mockA.waitForRequests(1, 5000)).toBe(true);
     const recorded = mockA.snapshot()[0]!;
 
-    // Reload to mock B + new key while the mock A stream is still running.
+    // Reload to mock B + an extra model while the mock A stream is still running.
     await rewriteConfig(gw.configPath, {
       apiKey: NEW_KEY,
-      channels: [makeChannel(mockB.baseUrl, { id: "b" })],
+      models: [
+        { name: DEFAULT_MODEL, channels: [makeChannel(mockB.baseUrl, { id: "b" })] },
+        { name: "reloaded-model", channels: [makeChannel(mockB.baseUrl, { id: "b-extra" })] },
+      ],
     });
-    await waitFor("reloaded auth to be active", async () => {
+    await waitFor("reloaded config to be active", async () => {
       const response = await gw.get("/v1/models", { headers: newAuth });
-      return response.status === 200;
+      if (response.status !== 200) return false;
+      const ids = (response.json().data as Array<{ id: string }>).map((model) => model.id);
+      return ids.includes("reloaded-model");
     });
 
     // The old stream is still in flight when the new config becomes active.
@@ -336,9 +343,7 @@ describe("YAML hot reload", () => {
 
     const address = app.server.address();
     if (address === null || typeof address === "string") throw new Error("gateway did not bind");
-    const initial = await fetch(`http://127.0.0.1:${address.port}/v1/models`, {
-      headers: { Authorization: `Bearer ${OLD_KEY}` },
-    });
+    const initial = await fetch(`http://127.0.0.1:${address.port}/v1/models`);
     expect(initial.status).toBe(200);
     await app.close();
 

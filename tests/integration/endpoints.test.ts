@@ -40,7 +40,8 @@ describe("health, /v1/models, auth-free requests and request validation", () => 
       `Bearer ${DEFAULT_API_KEY}`,
     ];
     for (const authorization of authorizationHeaders) {
-      const headers = authorization === undefined ? {} : { Authorization: authorization };
+      const headers: Record<string, string> =
+        authorization === undefined ? {} : { Authorization: authorization };
       const response = await gw.get("/v1/models", { headers });
       expect(response.status).toBe(200);
       expect(response.json().data.map((model: any) => model.id)).toEqual([DEFAULT_MODEL]);

@@ -1,0 +1,50 @@
+# chat2responses 单机部署编排（Node.js / TypeScript 网关）。
+# 使用前先准备配置（config/config.yaml 不入库）：
+#   cp config/config.example.yaml config/config.yaml
+# 并按实际环境编辑其中的 server.api_keys、models 与上游渠道。
+#
+# 注意：
+# - 若修改 YAML 的 server.port，必须同步修改下面的 ports 映射与 healthcheck 中的端口。
+# - 配置以只读方式挂载 ./config 目录，容器内固定读取 /app/config/config.yaml；
+#   保存修改后的 YAML 后，网关通过 watch 轮询（约 1 秒内）自动热重载并原子生效，
+#   无需重启/重建容器；在途请求与流继续使用旧配置快照。无效 YAML、校验失败或
+#   文件暂时不可读/被删除时保留旧配置并记录错误日志。
+# - server.host / server.port 的变化不会重绑监听端口（日志会警告；其他字段照常生效），
+#   仍需重启/重建容器；修改 server.port 时还必须同步下方 ports 映射与 healthcheck 中的端口。
+# - 不使用 Redis/Postgres，不向容器传递业务配置环境变量。
+# - 若 YAML 中使用 ${VAR} 占位符，需要自行把该变量传入容器（例如取消下方 environment
+#   注释并按需填写）；启动时缺失会直接失败，热重载时缺失则保留旧配置并记录错误。
+#   修改变量的值需要重启/重建容器，仅保存 YAML 不会改变容器环境。
+# - 内网 npm 源可在 build.args 中设置 NPM_CONFIG_REGISTRY，或构建时使用
+#   `docker compose build --build-arg NPM_CONFIG_REGISTRY=<registry URL>`。
+# - 仅本机客户端访问时，可把端口映射改为 "127.0.0.1:18080:18080" 以减少暴露面。
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # 可选：内网 npm 源（取消注释并替换为实际地址）
+      # args:
+      #   NPM_CONFIG_REGISTRY: "https://registry.npm.example.com"
+    image: chat2responses:local
+    ports:
+      - "18080:18080"
+    volumes:
+      - ./config:/app/config:ro
+    # environment:            # 可选：仅当 YAML 使用 ${VAR} 占位符时需要
+    #   - UPSTREAM_API_KEY=change-me
+    restart: unless-stopped
+    healthcheck:
+      # runtime 镜像没有 Python：用 Node 内置 fetch 探测 /healthz（不依赖 curl/wget）。
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:18080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true

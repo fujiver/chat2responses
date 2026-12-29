@@ -1,0 +1,31 @@
+# Dockerfile 只复制 package.json、package-lock.json、tsconfig*.json 与 src/；
+# 版本控制、本地依赖、构建产物、测试、文档、本地配置与密钥都不进入构建上下文。
+
+# 版本控制
+.git
+.gitignore
+
+# 本地依赖与构建产物（镜像内重新安装/编译）
+node_modules
+dist
+coverage
+*.tsbuildinfo
+
+# 本地配置文件与密钥（运行时由 compose 只读挂载 ./config）
+config/config.yaml
+config/config.local.yaml
+.env
+.env.*
+
+# 临时产物、E2E 诊断与日志
+.tmp
+.research
+pytest-of-*
+chat2responses_e2e_*
+*.log
+
+# 测试、文档与编排文件不参与镜像构建
+tests
+docs
+*.md
+compose.yaml

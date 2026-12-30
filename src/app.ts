@@ -36,7 +36,12 @@ import Fastify, {
 import { loadConfig, type AppConfig, type LogLevel } from "./config.js";
 import { GatewayError, type ErrorEnvelope } from "./errors.js";
 import type { ChatChunk, RequestPlan } from "./protocol/types.js";
-import { UpstreamClient } from "./upstream.js";
+import {
+  UpstreamClient,
+  type NegotiatedRequest,
+  type OpenedNegotiatedStream,
+  type OpenedStream,
+} from "./upstream.js";
 import { watchConfigFile, type ConfigWatcher } from "./configWatcher.js";
 
 /** Global request body limit (Codex contexts can exceed Fastify's 1 MiB default). */
@@ -66,6 +71,12 @@ export interface UpstreamLike {
    * fakes), `/v1/models` falls back to the configured downstream model names.
    */
   listModels?(): Promise<Record<string, unknown>>;
+  /**
+   * Route a raw Responses request across chat-format and responses-format
+   * channels. Real `UpstreamClient` implements this; simple fakes without it
+   * take the legacy translate-then-open path (chat only).
+   */
+  openNegotiated?(input: NegotiatedRequest): Promise<OpenedNegotiatedStream>;
 }
 
 export interface CreateAppOptions {
@@ -226,6 +237,15 @@ function channelIdOf(opened: OpenedStreamLike): string | null {
     if (typeof id === "string" && id.length > 0) return id;
   }
   return null;
+}
+
+/** Normalize raw pass-through chunks to Buffers for Readable/pipeline. */
+async function* bufferChunks(
+  chunks: AsyncIterable<Uint8Array>,
+): AsyncGenerator<Buffer, void, unknown> {
+  for await (const chunk of chunks) {
+    yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  }
 }
 
 function failedEventCode(event: Record<string, unknown>): string {
@@ -615,74 +635,205 @@ export function createApp(
           });
         }
 
-        const plan = await protocolAdapters.translateRequest(body);
-        model = plan.model;
-        streamFlag = plan.stream;
+        const negotiate = upstream.openNegotiated?.bind(upstream);
+        let negotiated: OpenedNegotiatedStream;
+        if (negotiate !== undefined) {
+          // Minimal envelope needed before any upstream call: an upstream may
+          // be a raw Responses channel, so full Chat conversion is lazy.
+          const rawModel = body.model;
+          if (typeof rawModel !== "string" || rawModel.trim().length === 0) {
+            throw new GatewayError("'model' is required and must be a non-empty string.", {
+              statusCode: 400,
+              code: "invalid_request",
+              errorType: "invalid_request_error",
+              param: "model",
+            });
+          }
+          if (
+            Object.prototype.hasOwnProperty.call(body, "stream") &&
+            typeof body.stream !== "boolean"
+          ) {
+            throw new GatewayError("'stream' must be a boolean.", {
+              statusCode: 400,
+              code: "invalid_request",
+              errorType: "invalid_request_error",
+              param: "stream",
+            });
+          }
+          model = rawModel;
+          streamFlag = body.stream === true;
+          emitLifecycle(log, "info", "start", {
+            model,
+            stream: streamFlag,
+            channel: null,
+            elapsedMs: 0,
+            errorCode: null,
+          });
+          negotiated = await negotiate({
+            model: rawModel,
+            stream: streamFlag,
+            rawBody: body,
+            makeChatPlan: () => protocolAdapters.translateRequest(body),
+          });
+        } else {
+          // Compatibility path for injected upstreams without openNegotiated.
+          const translated = await protocolAdapters.translateRequest(body);
+          model = translated.model;
+          streamFlag = translated.stream;
+          emitLifecycle(log, "info", "start", {
+            model,
+            stream: streamFlag,
+            channel: null,
+            elapsedMs: 0,
+            errorCode: null,
+          });
+          const opened = await upstream.open(translated);
+          negotiated = {
+            kind: "chat",
+            plan: translated,
+            stream: opened as unknown as OpenedStream,
+          };
+        }
 
-        emitLifecycle(log, "info", "start", {
-          model,
-          stream: streamFlag,
-          channel: null,
-          elapsedMs: 0,
-          errorCode: null,
-        });
+        if (negotiated.kind === "chat") {
+          const plan = negotiated.plan;
+          const opened = negotiated.stream;
+          model = plan.model;
+          streamFlag = plan.stream;
+          channelId = channelIdOf(opened);
+          const close = onceAsync(() => opened.close());
+          closeOpened = close;
 
-        // Must complete before any downstream byte is written: pre-first-byte
-        // failures stay ordinary JSON errors (429/502/504/...).
-        const opened = await upstream.open(plan);
-        channelId = channelIdOf(opened);
-        closeOpened = onceAsync(() => opened.close());
+          if (plan.stream) {
+            const raw = reply.raw;
+            let clientClosed = false;
+            // Node's async-generator cleanup cannot interrupt an await on the
+            // upstream chunk iterator; closing the opened stream on socket
+            // close makes real upstream streams abort and lets the generator's
+            // finally run. `onceAsync` keeps opened.close() to a single call.
+            const onRawClose = (): void => {
+              if (!raw.writableFinished) {
+                clientClosed = true;
+                void close().catch(() => {
+                  // The generator's finally will surface close failures; this
+                  // listener only triggers cancellation.
+                });
+              }
+            };
+            raw.once("close", onRawClose);
 
-        if (plan.stream) {
+            reply.hijack();
+            raw.writeHead(200, SSE_HEADERS);
+            handedOffToSse = true;
+            try {
+              const source = Readable.from(
+                encodeSseStream({
+                  plan,
+                  opened,
+                  channelId,
+                  startedAt,
+                  closeOpened: close,
+                  log,
+                  isClientClosed: () => clientClosed,
+                }),
+                { objectMode: false },
+              );
+              await pipeline(source, raw);
+              return reply;
+            } catch {
+              // The SSE generator already logged the failure (or cancellation);
+              // headers are on the wire, so the only safe action is to stop.
+              return reply;
+            } finally {
+              raw.off("close", onRawClose);
+            }
+          }
+
+          let result: Record<string, unknown>;
+          try {
+            result = await protocolAdapters.collectResponse(plan, opened.chunks);
+          } finally {
+            await close();
+          }
+          emitLifecycle(log, "info", "complete", {
+            model,
+            stream: streamFlag,
+            channel: channelId,
+            elapsedMs: performance.now() - startedAt,
+            errorCode: null,
+          });
+          return reply.send(result);
+        }
+
+        // Responses-format channel: relay the upstream body as-is. Only the
+        // model field was mapped to upstream_model inside UpstreamClient.
+        const rawOpened = negotiated;
+        channelId = rawOpened.channel.id;
+        const close = onceAsync(() => rawOpened.close());
+        closeOpened = close;
+
+        if (streamFlag) {
           const raw = reply.raw;
+          const headers: Record<string, string> = {
+            "Content-Type": rawOpened.contentType ?? "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+          };
           let clientClosed = false;
-          // Node's async-generator cleanup cannot interrupt an await on the
-          // upstream chunk iterator; closing the opened stream on socket
-          // close makes real upstream streams abort and lets the generator's
-          // finally run. `onceAsync` keeps opened.close() to a single call.
           const onRawClose = (): void => {
             if (!raw.writableFinished) {
               clientClosed = true;
-              void closeOpened?.().catch(() => {
-                // The generator's finally will surface close failures; this
-                // listener only triggers cancellation.
+              void close().catch(() => {
+                // The stream implementation also surfaces cleanup failures.
               });
             }
           };
           raw.once("close", onRawClose);
 
           reply.hijack();
-          raw.writeHead(200, SSE_HEADERS);
+          raw.writeHead(rawOpened.statusCode, headers);
           handedOffToSse = true;
           try {
-            const source = Readable.from(
-              encodeSseStream({
-                plan,
-                opened,
-                channelId,
-                startedAt,
-                closeOpened,
-                log,
-                isClientClosed: () => clientClosed,
-              }),
-              { objectMode: false },
-            );
+            const source = Readable.from(bufferChunks(rawOpened.chunks), { objectMode: false });
             await pipeline(source, raw);
+            if (!clientClosed) {
+              emitLifecycle(log, "info", "complete", {
+                model,
+                stream: streamFlag,
+                channel: channelId,
+                elapsedMs: performance.now() - startedAt,
+                errorCode: null,
+              });
+            }
             return reply;
-          } catch {
-            // The SSE generator already logged the failure (or cancellation);
-            // headers are on the wire, so the only safe action is to stop.
+          } catch (error) {
+            emitLifecycle(log, clientClosed ? "info" : "warn", clientClosed ? "cancelled" : "failed", {
+              model,
+              stream: streamFlag,
+              channel: channelId,
+              elapsedMs: performance.now() - startedAt,
+              errorCode: clientClosed
+                ? "cancelled"
+                : error instanceof GatewayError
+                  ? error.code
+                  : "upstream_stream_error",
+            });
             return reply;
           } finally {
             raw.off("close", onRawClose);
+            await close().catch(() => {
+              // The stream has already ended or been aborted.
+            });
           }
         }
 
-        let result: Record<string, unknown>;
+        const parts: Buffer[] = [];
         try {
-          result = await protocolAdapters.collectResponse(plan, opened.chunks);
+          for await (const chunk of rawOpened.chunks) {
+            parts.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
         } finally {
-          await closeOpened();
+          await close();
         }
         emitLifecycle(log, "info", "complete", {
           model,
@@ -691,7 +842,10 @@ export function createApp(
           elapsedMs: performance.now() - startedAt,
           errorCode: null,
         });
-        return reply.send(result);
+        return reply
+          .code(rawOpened.statusCode)
+          .header("Content-Type", rawOpened.contentType ?? "application/json")
+          .send(Buffer.concat(parts));
       } catch (error) {
         if (handedOffToSse) {
           // Never turn a post-hijack error into an HTTP error.

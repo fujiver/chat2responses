@@ -17,7 +17,8 @@
 
   按实际环境编辑至少以下内容：
    - `models[].name`：下游模型名（需与 Codex 的 `model` 一致）；
-  - 各渠道 `base_url`（`http(s)://...`，通常以 `/v1` 结尾，网关自动追加 `/chat/completions`）、`api_key`、`upstream_model`（缺省为下游模型名）、`priority` / `weight` / `enabled`；
+   - 各渠道 `base_url`（`http(s)://...`，通常以 `/v1` 结尾，网关按 `api_format` 追加 `/chat/completions` 或 `/responses`）、`api_key`、`upstream_model`（缺省为下游模型名）、`priority` / `weight` / `enabled`；
+   - 各渠道 `api_format`（可选，默认 `chat`）：`chat` 走 Chat Completions 转换；`responses` 直通上游原生 Responses API（请求/SSE 不做协议转换，`POST {base_url}/responses`，仅按 `upstream_model` 改写 `model`）；同一模型可混用两种格式；
   - 超时、`include_usage`、`max_tokens_field`、`reasoning_field` 等按上游能力调整。
 - **启动时**配置错误：进程会把 `Configuration error: ...` 打印到 stderr 并以退出码 `2` 退出（不会带着不完整配置继续启动）。**运行中**热重载遇到无效 YAML、校验失败或文件暂时不可读/被删除时不会退出：网关保留旧配置、记录错误日志，修正并再次保存后即可重新生效（见第 3 节）。
 - **配置文件必须存在且是普通文件**：`config/config.yaml` 不入库、不进入镜像（`.gitignore` 与 `.dockerignore` 均已排除）。`compose.yaml` 挂载的是整个 `./config` 目录（只读）到 `/app/config`；若启动时文件缺失，容器内读不到配置会直接按配置错误退出（不会使用任何默认配置）；运行中删除或暂时不可读则按热重载读取失败处理（保留旧配置并记录错误）。不要把它改成挂载不存在的单文件路径——Docker 会把缺失的宿主机路径创建成目录，导致同样或更隐蔽的读取错误。
@@ -167,7 +168,7 @@ docker compose logs --tail 100 gateway
 
   该请求不带密钥，仅用于 DNS/TCP/TLS 连通性检查；即使上游返回 `401` 等 HTTP 状态也说明网络可达（脚本打印状态并以 0 退出）；`fetch` 抛错（DNS 失败、连接被拒、TLS 失败等）才说明网络不可达。
 - 确认容器内的 DNS 解析、出站防火墙/安全组、上游 TLS 证书均正常。YAML 中没有代理配置项；若出站必须经过代理，需要在 Docker 网络/宿主机层解决并在修改后实测。
-- `base_url` 末尾斜杠会被归一化，网关固定追加 `/chat/completions`，因此 `base_url` 通常应写为 `https://host/v1`（或供应商要求的等价前缀）。
+- `base_url` 末尾斜杠会被归一化，网关按渠道 `api_format` 追加 `/chat/completions`（`chat`，默认）或 `/responses`（`responses`），因此 `base_url` 通常应写为 `https://host/v1`（或供应商要求的等价前缀）。
 
 ## 6. 密钥与文件权限
 
@@ -335,6 +336,7 @@ docker compose up -d --no-build
 - 在真实 Codex CLI 0.180.0-alpha.5.1 下，用外部网关模式经 `http://127.0.0.1:28080` 的容器网关（未传 `--gateway-api-key`，YAML 无 api_keys，Codex 仍发送占位 Authorization）跑通 `text`、`function_tool`、`namespace_tool`、`mixed`，并以 `deepseek-flash` + `--model-catalog` 跑通 `custom_tool`（最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。随后不重启容器修改挂载 YAML 新增 `reloaded-model`，日志出现 `config.reload ok generation=2 models=3 channels=3`（该次热重载验证时 `/v1/models` 仍为静态列表构建）。
 - 容器日志扫描未出现占位 Authorization 值、上游渠道 key 或 `Authorization` 头。
 - `/v1/models` 改接上游后的复核：`tests/unit` + `tests/integration` 共 569 项通过；真实 Codex 5 个 E2E 场景通过；用当前真实配置上游经临时端口 28090 的网关闭环请求无 Authorization 的 `/v1/models` 返回 200 与 30 个上游模型 id（含 `DeepSeek-V4.1-Flash`）。运行在宿主机 18080 上的旧进程需重启以加载该构建。
+- 双格式上游（`api_format: responses`）复核：`tests/unit` + `tests/integration` 共 584 项通过（新增 10 项 `openNegotiated` 单测与 5 项真实 HTTP 透传集成测试）；真实 Codex E2E `text`/`function_tool`/`namespace_tool`/`mixed` 4 项通过（本机当前 Codex 构建不再暴露 custom 工具，`custom_tool` 被 runner 标记为 SKIP）。透传功能用本地 mock Responses 上游经真实 HTTP 验证，未对真实第三方 Responses 上游联调，本次也未重建 Docker 镜像。
 - 本机 Docker Hub 直连受限且默认镜像站 `docker.aityp.com` 返回 401；验证时从可用镜像站拉取 `node:24-slim` 并打标准标签完成本地构建。Dockerfile 未写死私有镜像，目标环境可直接使用官方源、镜像站或第 7 节的内网/离线方案。
 
 ## 10. 排障清单
@@ -364,7 +366,9 @@ docker compose up -d --no-build
 | `502 upstream_auth_error` | 上游返回 401/403（属于不可转移错误，不会换渠道） | 核对渠道 `api_key`、`auth_header`/`auth_prefix` 与上游账号权限 |
 | `502 upstream_stream_error`（非流式响应） | 非流式请求在拿到首字后上游流中断、流内 error 或非法事件；`collectResponse` 聚合失败 | 看网关日志定位渠道与错误码；检查上游 SSE 稳定性；重试由客户端发起（网关不重试已开始消费的流） |
 | `504 upstream_timeout` | 所有候选超时（建连慢、首个可见增量超过 `first_byte_timeout_sec`），或非流式请求在流中空闲超过 `idle_timeout_sec` | 检查上游延迟与网络；适当增大 `connect_timeout_sec` / `first_byte_timeout_sec` / `idle_timeout_sec`；首字前的超时会自动转移下一候选 |
-| HTTP 200，但流中出现 `response.failed` | 流已开始后上游中断、流内 error、或超过 `idle_timeout_sec` | 查看网关日志定位渠道与错误码；调大 `idle_timeout_sec`；重试由客户端发起（网关不会续传或换渠道） |
+| HTTP 200，但流中出现 `response.failed`（chat 渠道） | 流已开始后上游中断、流内 error、或超过 `idle_timeout_sec` | 查看网关日志定位渠道与错误码；调大 `idle_timeout_sec`；重试由客户端发起（网关不会续传或换渠道） |
+| `api_format: responses` 渠道返回 400/404，或工具/字段行为与 chat 模式不同 | responses 渠道直接透传 Codex 原始 Responses 请求（仅改 `model`），不经过网关的 Chat 转换、工具名扁平化和字段清理；上游可能不支持某些 tools/字段（如 `namespace`/`custom`） | 核对 `upstream_model` 与上游是否原生支持 Responses 及这些工具/字段；必要时把该渠道改为 `api_format: chat`；查看上游日志/错误与网关错误 envelope 的渠道 id/上游状态码 |
+| `api_format: responses` 渠道透传中断，下游没有 `response.failed` | responses 渠道不改写事件，上游断开时网关只终止下游流（上游自己的 `response.failed` 会原样透传） | 重试由客户端发起；检查上游稳定性与 `idle_timeout_sec`；需要网关统一合成终止事件时改用 chat 渠道；非流式响应中途失败会返回 JSON 错误 envelope |
 | `500 internal_error` | 未预期的内部错误 | 查看网关错误日志（日志保留堆栈，但响应不泄漏堆栈/密钥）；必要时带上请求时间、模型与日志片段反馈，但不要粘贴密钥 |
 | 容器内访问不到宿主机上的上游 | 在 `base_url` 里写了容器内的 `127.0.0.1`，或宿主机防火墙拦截 | 改用 `host.docker.internal` / 宿主机网桥 IP / 局域网 IP；Linux 追加 `extra_hosts: ["host.docker.internal:host-gateway"]`；按 5.2 节用 Node `fetch` 从容器内验证 |
 | 启动或保存后提示未知字段/配置校验失败 | YAML 拼写错误、字段放错层级，或违反唯一性/范围约束（模型名重复、`channel id` 重复、无启用渠道、非法超时、旧 `api_keys` 结构不合法等） | 对照 `config/config.example.yaml` 与 `src/config.ts` 修正；启动时失败需修好后重启；运行中保存后的热重载失败会保留旧配置，修好再保存即可生效；也可按第 3 节预先校验 |

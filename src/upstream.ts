@@ -63,6 +63,41 @@ export interface OpenedStream {
   close(): Promise<void>;
 }
 
+/** Input for one downstream Responses request that may hit chat or responses channels. */
+export interface NegotiatedRequest {
+  model: string;
+  stream: boolean;
+  /** Original parsed downstream Responses JSON (never mutated). */
+  rawBody: Record<string, unknown>;
+  /**
+   * Lazily convert the raw body into a Chat RequestPlan. Only called when a
+   * channel with `apiFormat === "chat"` is actually reached; responses-format
+   * channels never need a Chat translation.
+   */
+  makeChatPlan: () => RequestPlan | Promise<RequestPlan>;
+}
+
+export interface OpenedChatStream {
+  readonly kind: "chat";
+  readonly plan: RequestPlan;
+  readonly stream: OpenedStream;
+}
+
+/** Raw pass-through stream from an upstream Responses API channel. */
+export interface OpenedResponsesStream {
+  readonly kind: "responses";
+  readonly channel: ChannelConfig;
+  /** Upstream 2xx status code to relay. */
+  readonly statusCode: number;
+  /** Upstream content-type header (or null when absent). */
+  readonly contentType: string | null;
+  /** Raw upstream body bytes; the first non-empty chunk is already buffered. */
+  readonly chunks: AsyncIterable<Uint8Array>;
+  close(): Promise<void>;
+}
+
+export type OpenedNegotiatedStream = OpenedChatStream | OpenedResponsesStream;
+
 // ---------------------------------------------------------------------------
 // Default transport
 // ---------------------------------------------------------------------------
@@ -168,6 +203,37 @@ function buildModelListHeaders(channel: ChannelConfig): Record<string, string> {
   return Object.fromEntries([...headers.values()]);
 }
 
+/** Headers for direct `POST {baseUrl}/responses` pass-through. */
+function buildResponsesHeaders(channel: ChannelConfig, stream: boolean): Record<string, string> {
+  const headers = new Map<string, [string, string]>();
+  for (const [name, value] of Object.entries(channel.extraHeaders)) {
+    headers.set(name.toLowerCase(), [name, value]);
+  }
+  if (channel.apiKey) {
+    headers.set(channel.authHeader.toLowerCase(), [
+      channel.authHeader,
+      `${channel.authPrefix}${channel.apiKey}`,
+    ]);
+  }
+  headers.set("accept", ["Accept", stream ? "text/event-stream" : "application/json"]);
+  headers.set("content-type", ["Content-Type", "application/json"]);
+  return Object.fromEntries([...headers.values()]);
+}
+
+/**
+ * Body for a Responses-format channel: original downstream body passed through
+ * unchanged except for the channel's model mapping. `extra_body` only fills
+ * keys not already present in the downstream body.
+ */
+function buildResponsesBody(
+  channel: ChannelConfig,
+  input: NegotiatedRequest,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = { ...channel.extraBody, ...input.rawBody };
+  body["model"] = channel.upstreamModel ?? input.model;
+  return body;
+}
+
 /** Build the outgoing body without mutating the plan or channel config. */
 function buildBody(channel: ChannelConfig, plan: RequestPlan): Record<string, unknown> {
   // Start from extra_body, then the protocol payload, then controlled fields.
@@ -200,6 +266,45 @@ function upstreamUrl(channel: ChannelConfig): string {
 
 function modelListUrl(channel: ChannelConfig): string {
   return `${channel.baseUrl.replace(/\/+$/, "")}/models`;
+}
+
+function responsesUrl(channel: ChannelConfig): string {
+  return `${channel.baseUrl.replace(/\/+$/, "")}/responses`;
+}
+
+/** First value of a response header, matched case-insensitively. */
+function responseHeader(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string | null {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== wanted) continue;
+    if (typeof value === "string") return value;
+    if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  }
+  return null;
+}
+
+/** Yield raw upstream body chunks without interpreting them. */
+async function* iterateRawBody(
+  body: UpstreamBodyLike,
+): AsyncGenerator<Uint8Array, void, unknown> {
+  const iterator = body[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const step = await iterator.next();
+      if (step.done) return;
+      if (step.value === undefined) continue;
+      yield typeof step.value === "string" ? Buffer.from(step.value, "utf8") : step.value;
+    }
+  } finally {
+    try {
+      await iterator.return?.();
+    } catch {
+      // The response body may already be closed/destroyed.
+    }
+  }
 }
 
 /**
@@ -1038,6 +1143,146 @@ class OpenedStreamImpl implements OpenedStream {
   }
 }
 
+interface RawChannelAttempt {
+  channel: ChannelConfig;
+  statusCode: number;
+  contentType: string | null;
+  inner: AsyncGenerator<Uint8Array, void, unknown>;
+  first: Uint8Array;
+  release(): Promise<void>;
+}
+
+class OpenedResponsesStreamImpl implements OpenedResponsesStream {
+  readonly kind = "responses" as const;
+  readonly channel: ChannelConfig;
+  readonly statusCode: number;
+  readonly contentType: string | null;
+  readonly chunks: AsyncIterable<Uint8Array>;
+  private readonly attempt: RawChannelAttempt;
+  private readonly run: AsyncGenerator<Uint8Array, void, unknown>;
+  private closePromise: Promise<void> | null = null;
+  private releasePromise: Promise<void> | null = null;
+  private closing = false;
+
+  constructor(attempt: RawChannelAttempt) {
+    this.attempt = attempt;
+    this.channel = attempt.channel;
+    this.statusCode = attempt.statusCode;
+    this.contentType = attempt.contentType;
+    this.run = this.iterate();
+    const iterator = this.run;
+    this.chunks = {
+      [Symbol.asyncIterator]: (): AsyncIterator<Uint8Array> => ({
+        next: () => iterator.next(),
+        return: async (value?: unknown) => {
+          this.closing = true;
+          const released = this.release();
+          try {
+            const result = await iterator.return(value as void);
+            await released;
+            return result;
+          } catch {
+            await released;
+            return { done: true, value: undefined };
+          }
+        },
+        throw: (cause?: unknown) => iterator.throw(cause),
+      }),
+    };
+  }
+
+  private async *iterate(): AsyncGenerator<Uint8Array, void, unknown> {
+    try {
+      yield this.attempt.first;
+      for (;;) {
+        const result = await this.nextWithIdleTimeout();
+        if (result.done) return;
+        yield result.value;
+      }
+    } catch (cause) {
+      if (this.closing) return;
+      if (cause instanceof UpstreamError) throw cause;
+      throw new UpstreamError(
+        `Upstream channel '${this.channel.id}' stream failed: ${errorName(cause)}.`,
+        {
+          statusCode: 502,
+          code: "upstream_stream_error",
+          errorType: "server_error",
+          channelId: this.channel.id,
+          retryable: false,
+        },
+      );
+    } finally {
+      await this.release();
+    }
+  }
+
+  private nextWithIdleTimeout(): Promise<IteratorResult<Uint8Array>> {
+    const pending = this.attempt.inner.next();
+    const idleMs = Math.max(1, this.channel.idleTimeoutSec * 1000);
+    return new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        void this.release();
+        pending.catch(() => {
+          // The aborted read rejects; the idle-timeout error below wins.
+        });
+        reject(
+          new UpstreamError(
+            `Upstream channel '${this.channel.id}' produced no data for ${formatSeconds(this.channel.idleTimeoutSec)}s.`,
+            {
+              statusCode: 504,
+              code: "upstream_timeout",
+              errorType: "server_error",
+              channelId: this.channel.id,
+              retryable: false,
+            },
+          ),
+        );
+      }, idleMs);
+
+      pending.then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(result);
+        },
+        (cause: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(cause);
+        },
+      );
+    });
+  }
+
+  private release(): Promise<void> {
+    if (this.releasePromise === null) {
+      this.releasePromise = this.attempt.release();
+    }
+    return this.releasePromise;
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
+    this.closing = true;
+    const released = this.release();
+    this.closePromise = (async () => {
+      try {
+        await this.run.return(undefined);
+      } catch {
+        // Resources were already released above.
+      }
+      await released;
+    })();
+    return this.closePromise;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Upstream client
 // ---------------------------------------------------------------------------
@@ -1138,8 +1383,7 @@ export class UpstreamClient {
     return { object: "list", data };
   }
 
-  /** Try candidate channels until one yields a visible chunk. */
-  async open(plan: RequestPlan): Promise<OpenedStream> {
+  private ensureOpen(): void {
     if (this.closed) {
       throw new UpstreamError("Upstream client is closed.", {
         statusCode: 503,
@@ -1148,42 +1392,27 @@ export class UpstreamClient {
         retryable: false,
       });
     }
-    const candidates = this.router.candidates(plan.model);
+  }
+
+  /**
+   * Chat-only entry point: try chat-format candidate channels until one yields
+   * a visible Chat chunk. Responses-format channels are not attempted here;
+   * the HTTP layer uses `openNegotiated` for mixed-format routing.
+   */
+  async open(plan: RequestPlan): Promise<OpenedStream> {
+    this.ensureOpen();
+    const candidates = this.router
+      .candidates(plan.model)
+      .filter((channel) => (channel.apiFormat ?? "chat") === "chat");
     if (candidates.length === 0) {
       throw new NoChannelAvailableError(plan.model);
     }
 
     const failures: RetryableFailure[] = [];
     for (const channel of candidates) {
-      if (this.closed) {
-        throw new UpstreamError("Upstream client is closed.", {
-          statusCode: 503,
-          code: "upstream_unavailable",
-          errorType: "server_error",
-          retryable: false,
-        });
-      }
-      let headers: Record<string, string>;
-      let bodyString: string;
+      this.ensureOpen();
       try {
-        headers = buildHeaders(channel);
-        bodyString = serializeBody(buildBody(channel, plan));
-      } catch {
-        throw new UpstreamError(
-          `Failed to serialize the upstream request for channel '${channel.id}'.`,
-          {
-            statusCode: 500,
-            code: "upstream_request_invalid",
-            errorType: "server_error",
-            channelId: channel.id,
-            retryable: false,
-          },
-        );
-      }
-
-      try {
-        const attempt = await this.openChannel(channel, headers, bodyString);
-        return new OpenedStreamImpl(attempt);
+        return await this.tryOpenChatChannel(channel, plan);
       } catch (cause) {
         if (cause instanceof RetryableFailure) {
           failures.push(cause);
@@ -1197,6 +1426,127 @@ export class UpstreamClient {
       throw new NoChannelAvailableError(plan.model);
     }
     throw allChannelsFailed(plan.model, failures);
+  }
+
+  /**
+   * Open one downstream Responses request against the highest-priority
+   * candidate that succeeds. Each candidate channel's `apiFormat` selects the
+   * upstream protocol:
+   *  - `chat`: lazily translate the raw body via `makeChatPlan()` and use the
+   *    existing Chat SSE → Responses conversion pipeline;
+   *  - `responses`: POST the raw body (only `model` mapped) to `{baseUrl}/responses`
+   *    and return its raw body stream for direct pass-through.
+   * Candidate order, weights and pre-first-byte failover are shared across both
+   * formats. A Chat translation failure skips chat candidates and still allows
+   * later responses-format candidates to accept the raw request.
+   */
+  async openNegotiated(input: NegotiatedRequest): Promise<OpenedNegotiatedStream> {
+    this.ensureOpen();
+    const candidates = this.router.candidates(input.model);
+    if (candidates.length === 0) {
+      throw new NoChannelAvailableError(input.model);
+    }
+
+    const failures: RetryableFailure[] = [];
+    let chatPlan: RequestPlan | null = null;
+    let chatPlanResolved = false;
+    let chatPlanError: unknown;
+    for (const channel of candidates) {
+      this.ensureOpen();
+      if ((channel.apiFormat ?? "chat") === "responses") {
+        try {
+          return await this.tryOpenResponsesChannel(channel, input);
+        } catch (cause) {
+          if (cause instanceof RetryableFailure) {
+            failures.push(cause);
+            continue;
+          }
+          throw cause;
+        }
+      }
+
+      if (!chatPlanResolved) {
+        chatPlanResolved = true;
+        try {
+          chatPlan = await input.makeChatPlan();
+        } catch (cause) {
+          chatPlanError = cause;
+        }
+      }
+      if (chatPlan === null) {
+        // This request is not valid for Chat channels; a later responses-format
+        // candidate can still accept the raw Responses body.
+        continue;
+      }
+      try {
+        const stream = await this.tryOpenChatChannel(channel, chatPlan);
+        return { kind: "chat", plan: chatPlan, stream };
+      } catch (cause) {
+        if (cause instanceof RetryableFailure) {
+          failures.push(cause);
+          continue;
+        }
+        throw cause;
+      }
+    }
+
+    if (failures.length > 0) {
+      throw allChannelsFailed(input.model, failures);
+    }
+    if (chatPlanError !== undefined) {
+      throw chatPlanError;
+    }
+    throw new NoChannelAvailableError(input.model);
+  }
+
+  private async tryOpenChatChannel(
+    channel: ChannelConfig,
+    plan: RequestPlan,
+  ): Promise<OpenedStream> {
+    let headers: Record<string, string>;
+    let bodyString: string;
+    try {
+      headers = buildHeaders(channel);
+      bodyString = serializeBody(buildBody(channel, plan));
+    } catch {
+      throw new UpstreamError(
+        `Failed to serialize the upstream request for channel '${channel.id}'.`,
+        {
+          statusCode: 500,
+          code: "upstream_request_invalid",
+          errorType: "server_error",
+          channelId: channel.id,
+          retryable: false,
+        },
+      );
+    }
+    const attempt = await this.openChannel(channel, headers, bodyString);
+    return new OpenedStreamImpl(attempt);
+  }
+
+  private async tryOpenResponsesChannel(
+    channel: ChannelConfig,
+    input: NegotiatedRequest,
+  ): Promise<OpenedResponsesStream> {
+    let headers: Record<string, string>;
+    let bodyString: string;
+    try {
+      headers = buildResponsesHeaders(channel, input.stream);
+      bodyString = serializeBody(buildResponsesBody(channel, input));
+    } catch {
+      throw new UpstreamError(
+        `Failed to serialize the upstream request for channel '${channel.id}'.`,
+        {
+          statusCode: 500,
+          code: "upstream_request_invalid",
+          errorType: "server_error",
+          channelId: channel.id,
+          retryable: false,
+        },
+      );
+    }
+    const attempt = await this.openRawResponseChannel(channel, headers, bodyString);
+    return new OpenedResponsesStreamImpl(attempt);
   }
 
   /** Close all internally owned HTTP agents. Idempotent. */
@@ -1328,6 +1678,188 @@ export class UpstreamClient {
         }
       }
     }
+  }
+
+  /**
+   * Open a POST {baseUrl}/responses request and wait for the first non-empty
+   * raw body chunk. Everything before that point is eligible for failover;
+   * the returned attempt exposes raw bytes only.
+   */
+  private async openRawResponseChannel(
+    channel: ChannelConfig,
+    headers: Record<string, string>,
+    bodyString: string,
+  ): Promise<RawChannelAttempt> {
+    const controller = new AbortController();
+    let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
+    let firstByteExpired = false;
+    let response: UpstreamResponseLike | undefined;
+    let inner: AsyncGenerator<Uint8Array, void, unknown> | undefined;
+    let agent: Agent | undefined;
+    let releasePromise: Promise<void> | null = null;
+    const timeoutFailure = (): RetryableFailure =>
+      new RetryableFailure(
+        "timeout",
+        channel.id,
+        null,
+        `timed out after ${formatSeconds(channel.firstByteTimeoutSec)}s`,
+      );
+
+    const clearFirstByteTimer = (): void => {
+      if (firstByteTimer !== undefined) {
+        clearTimeout(firstByteTimer);
+        firstByteTimer = undefined;
+      }
+    };
+
+    const destroyAgent = async (): Promise<void> => {
+      if (agent === undefined) return;
+      const current = agent;
+      agent = undefined;
+      this.liveAgents.delete(current);
+      if (current.destroyed) return;
+      try {
+        await current.destroy();
+      } catch {
+        // Ignore cleanup failures.
+      }
+    };
+
+    const release = (): Promise<void> => {
+      if (releasePromise !== null) return releasePromise;
+      releasePromise = (async () => {
+        clearFirstByteTimer();
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort failures.
+        }
+        try {
+          response?.body.destroy?.();
+        } catch {
+          // Ignore cleanup failures.
+        }
+        if (inner !== undefined) {
+          try {
+            await inner.return(undefined);
+          } catch {
+            // The generator may already have failed/completed.
+          }
+        }
+        await destroyAgent();
+      })();
+      return releasePromise;
+    };
+
+    firstByteTimer = setTimeout(() => {
+      firstByteExpired = true;
+      try {
+        controller.abort();
+      } catch {
+        // The first-byte error is surfaced through the catch blocks below.
+      }
+    }, Math.max(1, channel.firstByteTimeoutSec * 1000));
+
+    let dispatcher: Dispatcher;
+    if (this.injectedDispatcher !== undefined) {
+      dispatcher = this.injectedDispatcher;
+    } else {
+      const connectTimeoutMs = Math.max(1, Math.round(channel.connectTimeoutSec * 1000));
+      agent = new Agent({
+        connectTimeout: connectTimeoutMs,
+        headersTimeout: 0,
+        bodyTimeout: 0,
+      });
+      this.liveAgents.add(agent);
+      dispatcher = agent;
+    }
+
+    try {
+      response = await this.requestFn(responsesUrl(channel), {
+        method: "POST",
+        headers,
+        body: bodyString,
+        dispatcher,
+        signal: controller.signal,
+        headersTimeout: 0,
+        bodyTimeout: 0,
+      });
+    } catch (cause) {
+      await release();
+      if (firstByteExpired || isTimeoutError(cause)) throw timeoutFailure();
+      throw new RetryableFailure("connection", channel.id, null, errorName(cause));
+    }
+
+    const body = response.body;
+    if (typeof body.on === "function") {
+      body.on("error", () => {
+        // The async iterator / pending reads report the failure separately.
+      });
+    }
+
+    if (firstByteExpired) {
+      await release();
+      throw timeoutFailure();
+    }
+
+    const status = response.statusCode;
+    if (status < 200 || status >= 300) {
+      await release();
+      throw failureForStatus(channel, status);
+    }
+
+    inner = iterateRawBody(body);
+    let first: Uint8Array | null = null;
+    try {
+      for (;;) {
+        const step = await inner.next();
+        if (step.done) {
+          throw new RetryableFailure("stream", channel.id, null, "stream ended before the first byte");
+        }
+        if (step.value.length === 0) {
+          if (firstByteExpired) throw timeoutFailure();
+          continue;
+        }
+        first = step.value;
+        break;
+      }
+    } catch (cause) {
+      await release();
+      if (cause instanceof RetryableFailure) throw cause;
+      if (firstByteExpired) throw timeoutFailure();
+      if (cause instanceof UpstreamError) {
+        throw new RetryableFailure("upstream", channel.id, null, cause.message);
+      }
+      throw new RetryableFailure("connection", channel.id, null, errorName(cause));
+    }
+
+    if (firstByteExpired) {
+      await release();
+      throw timeoutFailure();
+    }
+    if (first === null) {
+      await release();
+      throw timeoutFailure();
+    }
+
+    clearFirstByteTimer();
+    const attemptRelease = release;
+    const trackedRelease = async (): Promise<void> => {
+      try {
+        await attemptRelease();
+      } finally {
+        this.liveReleases.delete(trackedRelease);
+      }
+    };
+    this.liveReleases.add(trackedRelease);
+    return {
+      channel,
+      statusCode: status,
+      contentType: responseHeader(response.headers, "content-type"),
+      inner,
+      first,
+      release: trackedRelease,
+    };
   }
 
   private async openChannel(

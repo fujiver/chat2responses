@@ -305,6 +305,8 @@ async function writeChunk(res: ServerResponse, payload: Buffer): Promise<void> {
 
 export class MockUpstream {
   scenario: Scenario;
+  /** Scenario for POST …/responses (raw Responses pass-through channels); null = 404. */
+  responsesScenario: Scenario | null = null;
   requests: RecordedRequest[] = [];
   errors: string[] = [];
   /** Model ids returned by the mock's `GET /v1/models` endpoint. */
@@ -459,16 +461,24 @@ export class MockUpstream {
     try {
       if (method === "POST") {
         let reply: Reply;
-        try {
-          const result = await this.scenario(record);
-          if (!(result instanceof Reply)) {
-            throw new TypeError(`scenario must return Reply, got ${typeof result}`);
+        const normalizedPath = path.replace(/\/+$/, "");
+        const selectedScenario = normalizedPath.endsWith("/responses")
+          ? this.responsesScenario
+          : this.scenario;
+        if (selectedScenario === null) {
+          reply = errorReply(404, "not found", { errorType: "invalid_request_error" });
+        } else {
+          try {
+            const result = await selectedScenario(record);
+            if (!(result instanceof Reply)) {
+              throw new TypeError(`scenario must return Reply, got ${typeof result}`);
+            }
+            reply = result;
+          } catch (error) {
+            const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+            this.errors.push(`scenario failed: ${detail}`);
+            reply = errorReply(500, `scenario failed: ${detail}`);
           }
-          reply = result;
-        } catch (error) {
-          const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-          this.errors.push(`scenario failed: ${detail}`);
-          reply = errorReply(500, `scenario failed: ${detail}`);
         }
         await this.sendReply(reply, record, res);
       } else if (method === "GET") {

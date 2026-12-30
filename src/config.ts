@@ -35,9 +35,12 @@ export interface ServerConfig {
 }
 
 export type MaxTokensField = "max_tokens" | "max_completion_tokens";
+export type UpstreamApiFormat = "chat" | "responses";
 
 export interface ChannelConfig {
   id: string;
+  /** Upstream API shape: Chat Completions (translated) or Responses (passed through). */
+  apiFormat: UpstreamApiFormat;
   baseUrl: string;
   apiKey: string;
   upstreamModel: string | null;
@@ -111,6 +114,7 @@ function validBaseUrl(value: string): boolean {
 const channelSchema = z
   .object({
     id: z.string().min(1),
+    api_format: z.enum(["chat", "responses"]).default("chat"),
     base_url: z.string().min(1).refine(validBaseUrl, "base_url must start with http:// or https:// and include a host"),
     api_key: z.string().default(""),
     upstream_model: z.string().nullable().optional(),
@@ -215,6 +219,7 @@ function toChannelConfig(raw: RawChannel): ChannelConfig {
 
   return {
     id: raw.id,
+    apiFormat: raw.api_format,
     baseUrl: raw.base_url.trim().replace(/\/+$/, ""),
     apiKey: raw.api_key,
     upstreamModel,

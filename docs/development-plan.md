@@ -9,8 +9,8 @@
 构建一个 TypeScript + Node.js 网关：
 
 - **下游**：接收 OpenAI Responses API 格式请求（`POST /v1/responses`，SSE 流式与同步 JSON），按 Codex 实际协议面兼容。
-- **上游**：转换为 OpenAI Chat Completions 格式，以 `stream=true` 调用多个上游渠道并解析其 SSE。
-- **再下发**：把 Chat 增量（文本、推理、工具调用）实时转换为 Responses SSE 事件（或聚合成同步响应）。
+- **上游**：按渠道配置的 `api_format` 选择协议——`chat` 渠道转换为 OpenAI Chat Completions 格式并解析其 SSE；`responses` 渠道直通上游原生 Responses API（`POST {base_url}/responses`，请求与响应字节原样透传，只按 `upstream_model` 改写 `model`）。
+- **再下发**：`chat` 渠道把 Chat 增量（文本、推理、工具调用）实时转换为 Responses SSE 事件（或聚合成同步响应）；`responses` 渠道把上游状态码、`Content-Type` 与 JSON/SSE 字节直接写回下游。
 - **多渠道**：按 YAML 配置模型、渠道、优先级、权重、鉴权头与超时；支持同优先级加权轮询和首字前故障转移。
 - **部署**：Docker Compose 单容器（Node 24 LTS 运行时）；所有应用配置在一个 YAML 中，只读挂载；支持 YAML 热重载（监听文件、有效变更自动生效），`server.host/port` 变更仍需重启。
 
@@ -23,11 +23,11 @@
 | 上游 HTTP | undici 8（流式请求、连接/读取取消）；SSE 自行增量解析，不依赖额外 SSE 框架 |
 | 配置校验 | `yaml` + `zod`（strict，未知字段报错，启动失败即拒绝启动） |
 | 测试 | Vitest 5；本地 Node HTTP mock 上游；真实 Codex CLI E2E（独立 TS runner） |
-| 上游协议 | 以 OpenAI Chat Completions 兼容协议为主；不直接实现 Anthropic/Gemini 原生协议 |
+| 上游协议 | 每个渠道可配 `api_format: chat`（默认，OpenAI Chat Completions 兼容）或 `responses`（上游原生 Responses API，直通透传）；同一模型可混用两种渠道；不直接实现 Anthropic/Gemini 原生协议 |
 | 下游兼容范围 | 根据下游工具 **Codex** 的实际调用面裁剪（见第 2、3 节） |
 | 下游鉴权 | **不需要**：不要求 `Authorization`/API Key；客户端携带任意 `Authorization` 或旧 `api_keys` 一律忽略、不校验；上游渠道仍使用各自 `api_key` |
 | 配置生效 | **YAML 热重载**（需求追加）：监听挂载的配置文件，有效变更原子生效，在途请求/流不中断；无效配置保留旧配置；`server.host/port` 变更需重启 |
-| 路由与容错 | 优先级分组 + 同组平滑加权轮询 + **首条可见增量之前**故障转移；已开始下发后不中途换渠道 |
+| 路由与容错 | 优先级分组 + 同组平滑加权轮询 + **chat 首个可见增量 / responses 首个非空响应体字节之前**故障转移；已开始下发后不中途换渠道 |
 | 部署形态 | 单机 Docker Compose；不引入 Redis/Postgres；网关无跨请求持久状态 |
 | 迁移策略 | 已完成：TS 版本通过单元/集成/真实 Codex/Docker 验证后，已删除 Python 运行代码、测试与工具链，仓库只保留 TS/Node 一套实现 |
 
@@ -97,6 +97,7 @@
 ### 3.1 纳入 v1
 
 - `POST /v1/responses`：`stream=true`（SSE）与 `stream=false`（同步 JSON）；`GET /v1/models`（转接上游 `{base_url}/models` 并合并去重）；`GET /healthz`。
+- 上游渠道格式（新增）：每个渠道可配 `api_format: "chat"`（默认，经 Chat 转换）或 `"responses"`（原生 Responses API 直通）。`responses` 渠道将下游请求体原样 POST 到 `{base_url}/responses`（仅按 `upstream_model` 改写 `model`，`extra_body` 只补缺失键），把上游 2xx 状态码、`Content-Type` 与 JSON/SSE 字节直接透传；同一模型可混用两种格式，按统一优先级/权重选择并在首字前故障转移；只有实际尝试到 `chat` 渠道时才惰性执行 Chat 转换，因此 Chat 不兼容的请求仍可能由后续 `responses` 渠道直通成功。
 - 请求：`input` 字符串或 item 数组；role `system`/`developer`/`user`/`assistant`；文本 part `input_text`/`output_text`/`text`；user 图片 `input_image`（`image_url` 形式）；工具历史 `function_call`、`function_call_output`、`custom_tool_call`、`custom_tool_call_output`；工具定义 `function`、`custom` 及包含 function/custom 的 `namespace` 分组；并行工具调用。
 - 请求字段：`instructions`、`tool_choice`（字符串或指定 function/custom）、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`text.format`（text/json_object/json_schema）；忽略 `reasoning`/`store`/`include`/`metadata` 等非 Chat 字段。
 - 响应：SSE 文本、reasoning summary、function_call、custom_tool_call 的 added/delta/done；`response.created`/`in_progress`/`completed`/`failed`；同步 JSON 响应对象与流式 `completed.response` 同构；usage（prompt/completion/total/cached/reasoning，缺失为零值结构）。
@@ -105,12 +106,12 @@
 
 ### 3.2 明确不支持（v1）
 
-- `previous_response_id`、`conversation`、`store` 的服务端语义、`GET/DELETE /v1/responses/{id}`、响应列表与检索。
+- （`chat` 渠道）`previous_response_id`、`conversation`、`store` 的服务端语义、`GET/DELETE /v1/responses/{id}`、响应列表与检索；这些字段在 `responses` 渠道上会原样透传给上游，是否支持由上游决定。
 - Files API、`input_file` / `file_id`、`input_image.file_id`、容器/代码解释器托管、MCP 服务端托管调用。
-- 内置工具类型（`web_search`、`file_search`、`computer_use_preview`、`image_generation`、`code_interpreter`、`local_shell` 等）：请求中出现时丢弃并 warning，不转发；`tool_choice` 显式指向被丢弃工具时 400。Codex 开启 web_search 等内置工具时模型将看不到它们。
-- `background: true`、流式续传 `starting_after`、`response.incomplete`（见 2.2 的取舍）。
+- （`chat` 渠道）内置工具类型（`web_search`、`file_search`、`computer_use_preview`、`image_generation`、`code_interpreter`、`local_shell` 等）丢弃并 warning，不转发；`tool_choice` 显式指向被丢弃工具时 400。`responses` 渠道不改写 tools，原样交给上游，由上游支持情况决定。
+- （`chat` 渠道的网关转换）`background: true`、流式续传 `starting_after`、`response.incomplete`（见 2.2 的取舍）；`responses` 渠道按上游原始事件透传，网关不合成这些事件。
 - `/v1/responses/compact` 远程压缩；上游原生 Anthropic/Gemini 协议；WebSocket；浏览器 CORS；多租户配额/计费；Redis 共享限流；YAML 热加载。
-- 上游非 SSE 响应（即使 `stream=true` 返回整段 JSON）：按上游错误处理并在首字前尝试下一渠道。
+- `chat` 渠道上游非 SSE 响应（即使 `stream=true` 返回整段 JSON）：按上游错误处理并在首字前尝试下一渠道。`responses` 渠道只要求 2xx 且存在响应体，状态码/`Content-Type`/字节原样透传，不校验其是否为合法 SSE 或 Responses JSON。
 
 ## 4. 总体架构
 
@@ -119,19 +120,20 @@ Codex / 任意 Responses 客户端
         │  POST /v1/responses (JSON；stream=true 时期望 SSE)
         ▼
 ┌──────────────────────── Fastify (src/app.ts) ─────────────────────────┐
-│ JSON body → translateRequest → RequestPlan（不校验下游 Authorization）   │
+│ JSON body（不校验下游 Authorization）→ Router.candidates(model)       │
 │   ▼                                                                    │
-│ UpstreamClient.open(plan) ── Router.candidates(model) ── 优先级+SWRR   │
-│   │  逐个渠道尝试：建连/首字前失败 → 下一候选（每渠道一次）              │
-│   ▼  返回 OpenedStream(channel, chunks: AsyncIterable<ChatChunk>, close)│
-│ plan.stream ? ResponsesStreamTranslator.translate(chunks)             │
-│              : collectResponse(plan, chunks)                           │
+│ UpstreamClient.openNegotiated：逐个渠道尝试（优先级+SWRR，首字前转移） │
+│   ├─ api_format=chat：按需 translateRequest → POST /chat/completions   │
+│   │    OpenedStream(ChatChunk) → ResponsesStreamTranslator → SSE       │
+│   └─ api_format=responses：不改写地 POST /responses（仅映射 model）    │
+│        OpenedResponsesStream(raw bytes/status/content-type) → 原样透传 │
 │   ▼                                                                    │
-│ hijack + writeHead + pipeline(Readable.from(SSE frames), raw)          │
+│ hijack + writeHead + pipeline(Readable.from(…), raw)；非流式则聚合后返回 │
 └────────────────────────────────────────────────────────────────────────┘
-        │  POST {baseUrl}/chat/completions, stream=true（undici）
+        │  chat 渠道：POST {baseUrl}/chat/completions
+        │  responses 渠道：POST {baseUrl}/responses
         ▼
-OpenAI Chat Completions 兼容上游渠道（同一模型可有多个优先级/权重）
+OpenAI Chat Completions 兼容上游 / 原生 Responses 上游（同一模型可混用）
 ```
 
 源码模块：
@@ -144,14 +146,14 @@ OpenAI Chat Completions 兼容上游渠道（同一模型可有多个优先级/�
 | `src/protocol/request.ts` | Responses 请求 → Chat 请求 |
 | `src/protocol/stream.ts` | Chat chunk 流 → Responses SSE 事件 / `collectResponse` |
 | `src/router.ts` | 优先级分组 + 平滑加权轮询候选排序 |
-| `src/upstream.ts` | undici 上游请求、Chat SSE 增量解析、上游 `/models` 转接、超时、首字前故障转移 |
+| `src/upstream.ts` | undici 上游请求、双格式协商与 Responses 直通透传、Chat SSE 增量解析、上游 `/models` 转接、超时、首字前故障转移 |
 | `src/app.ts` | Fastify 应用工厂、路由、SSE 管线、错误与日志（不校验下游 Authorization） |
 | `src/index.ts` | CLI `--config PATH`、启动与优雅关闭 |
 
 设计要点：
 
 1. **协议与网络解耦**：请求映射、流式状态机、上游/路由、HTTP 层可独立单测；协议层不依赖 Fastify/undici。
-2. **故障转移边界明确**：`UpstreamClient.open` 在拿到第一条可见 chunk 前不 resolve；返回后由 API 写字节，后续错误只能以 `response.failed` 结束，不重试。
+2. **故障转移边界明确**：`UpstreamClient.openNegotiated` 在 chat 渠道拿到第一条可见 ChatChunk、或在 responses 渠道拿到上游 2xx 与首个非空响应体字节之前不 resolve；返回后由 API 写字节，chat 流中错误以 `response.failed` 结束，responses 透传流中错误只终止下游流，均不中途换渠道。
 3. **逐事件惰性解析**：SSE 解析不能把一次网络读取中的多个事件批量处理；内容后紧跟 error 时必须先让消费方拿到已解析的 content。这是早期实现曾出现、TS 版必须持续覆盖的回归点。
 4. **无状态**：没有响应存储；Codex 每轮携带完整 input；无 Redis/Postgres。
 5. **名称重映射集中**：namespace/custom 的扁平化、去冲突、反向还原只由 `ToolRegistry` 负责。
@@ -209,7 +211,8 @@ models:
   - name: "gpt-5.1-codex-mini"
     channels:
       - id: "primary"
-        base_url: "https://api.example.com/v1"   # 自动追加 /chat/completions
+        api_format: "chat"                       # chat | responses
+        base_url: "https://api.example.com/v1"   # chat 追加 /chat/completions；responses 追加 /responses
         api_key: "..."
         upstream_model: "deepseek-v4-pro"
         priority: 0
@@ -340,10 +343,11 @@ E2E 的 Codex 可通过 `--codex-bin`/`CODEX_BIN` 指定（本机不在 PATH）�
 
 - **实现状态**：已完全切换为 TypeScript + Node.js。运行时为 Fastify 5.12.10 + undici 8.14.1 + zod 4.6.7 + yaml 2.9.1；TypeScript 5.9.3（strict，ESM/NodeNext）；测试为 Vitest 5.1.2。本机开发运行时为 Node 27.0.0-alpha.0.5.0，Docker 运行时为 `node:24-slim`（Node v24.24.0）。Python 实现、18 个 Python 测试文件、`pyproject.toml`、`.venv`、pytest/ruff 缓存与 `.research` 研究文件均已删除；最终仓库只保留 TS/Node 实现与文档。
 - **静态验证**：`npm run typecheck` exit 0；`npm run build` exit 0，生成 `dist/index.js` 等产物。
-- **测试结果**：需求调整为“下游免鉴权 + `/v1/models` 转接上游”后，`npm run typecheck`、`npm run build` 通过；`tests/unit` + `tests/integration` 共 13 个文件、**569 项全部通过**（0 失败、0 跳过，约 5.3s），构成为单元 509 项（请求转换 297、ToolRegistry 21、流式转换 36、路由 12、上游客户端 70、Fastify 运行时/热重载/CLI 73）+ 集成 60 项（含热重载 5 项）；真实 Codex E2E `tests/e2e/codex.e2e.test.ts` **5 项全部通过**（含 `custom_tool`，使用本机更新后的 Codex 可执行文件，5 个场景均在真实网关下通过）。E2E 无 Codex 时自动 skip，其余测试仍全部通过。
+- **测试结果**：加入“上游渠道 `api_format: chat | responses` 双格式”后，`npm run typecheck`、`npm run build` 通过；`tests/unit` + `tests/integration` 共 14 个文件、**584 项全部通过**（0 失败、0 跳过，约 5.1s），构成为单元 519 项（请求转换 297、ToolRegistry 21、流式转换 36、路由 12、上游客户端 80、Fastify 运行时/热重载/CLI 73）+ 集成 65 项（含热重载 5 项、Responses 透传 5 项）；真实 Codex E2E `tests/e2e/codex.e2e.test.ts`：`text`、`function_tool`、`namespace_tool`、`mixed` **4 项通过**，`custom_tool` 因本机更新后的 Codex/模型目录不再暴露 custom 工具而 **SKIP**（runner 明确报告为环境工具面限制）；无 Codex 时 E2E 自动 skip，其余测试仍全部通过。
 - **免鉴权验证**：单元与集成测试覆盖“无 Authorization、错误 Bearer、Basic/Token、空 Bearer、带空格的任意值”均不返回 401，`/v1/models` 与 `/v1/responses` 正常处理；旧式 `server.api_keys` 可加载但被忽略；携带任意 Authorization 的重载后请求同样被忽略。真实容器验证：不带 Authorization、错误 Bearer、Basic、空 Bearer、任意 Bearer 访问 `/v1/models` 均返回 200；不带 Authorization 与带错误 Bearer 的 `/v1/responses` 均返回 200（`E2E_TEXT_OK`）。
 - **热重载验证**：单元测试 6 项 + 集成测试 5 项（真实临时 YAML、短轮询间隔）通过：修改 `models`/`channels` 后新请求走新渠道、`/v1/models`（转接上游后）反映新渠道的上游列表，任意/缺失 Authorization 仍被忽略；非法 YAML 与 schema 校验失败时保留旧配置，修复后自动生效；在途慢速长流在重载期间完整完成；`app.close()` 后 watcher 停止。真实 Docker 容器内额外验证：修改挂载的 `config/config.yaml` 新增 `reloaded-model` 后无需重启，日志出现 `config.reload ok generation=2 models=3 channels=3`（该次验证时 `/v1/models` 尚未改为上游转接）。
 - **`/v1/models` 转接验证**：单测/集成覆盖各启用渠道并发 `GET {baseUrl}/models`（渠道鉴权头、Accept JSON、无请求体）、按配置顺序合并并按 id 去重、失败渠道跳过、全部失败映射 429/504/502（503 无渠道/已关闭）、非法响应不回传上游 body、`updateConfig` 后使用新渠道、下游 Authorization 仍忽略；真实配置上游（30 个模型）经临时端口 28090 的网关闭环验证：无 Authorization `GET /v1/models` 返回 200，包含 `DeepSeek-V4.1-Flash` 等 30 个上游模型 id。注意运行在 18080 上的旧进程需重启后才会加载该功能。
+- **上游双格式验证**：单元测试新增 10 项覆盖 `openNegotiated`：responses 渠道的 `POST {baseUrl}/responses` URL/渠道鉴权/原始 JSON 请求体（仅按 `upstreamModel` 改写 `model`）、原始 SSE 与 JSON 字节透传、`Accept` 随 `stream` 切换、responses↔chat 双向首字前故障转移与惰性 Chat 转换、Chat 不兼容请求跳过 chat 候选后由 responses 候选成功、无 responses 候选成功时抛出原始 Chat 转换错误、responses 渠道不可转移 4xx 不换渠道、首个非空字节超时后转移、流中断映射 `upstream_stream_error`、chat-only `open()` 忽略 responses 渠道。集成测试新增 5 项（真实 Fastify + 真实 UpstreamClient + 本地 mock Responses 上游）：下游原始 SSE 字节/状态/`Content-Type` 原样回传且上游只收到映射后的 `model` 与渠道密钥（下游 Authorization 不转发）、非流式上游 JSON 字节原样回传、responses 主渠道 503 后 chat 备渠道转换成功、chat 主渠道对 `previous_response_id` 转换失败后 responses 备渠道原样透传成功、全部 responses 渠道失败映射 429 且错误消息不泄漏上游 body。未对真实第三方 Responses 上游做在线联调（使用本地 mock 经真实 HTTP 验证透传）；该功能尚未重新构建/验证 Docker 镜像。
 - **Docker 验证**：`docker compose build` 成功构建 `chat2responses:local`（Node 24 多阶段、非 root、仅生产依赖，runtime 镜像不含 config）；容器以只读挂载 `./config` 启动并达到 `healthy`。验证时宿主机 `18080` 被一个仍在运行的旧版 `node dist/index.js` 进程占用（不是本次启动，未终止），因此用临时 Compose override 将宿主端口发布为 `28080`（容器内仍监听 18080，`compose.yaml` 默认仍为 `18080:18080`），`GET http://127.0.0.1:28080/healthz` 返回 `{"status":"ok"}`。容器日志扫描未出现占位 Authorization、上游 key。
 - **真实 Codex + Docker E2E**：经 `http://127.0.0.1:28080` 的容器网关以外部模式运行 `tests/e2e/runCodexE2e.ts`（未传 `--gateway-api-key`，网关配置也没有 api_keys，Codex 仍会发送占位 Authorization），`text`、`function_tool`、`namespace_tool`、`mixed` 四个场景全部 PASS；以 `deepseek-flash` + `--model-catalog C:/Users/Administrator/.codex/models.json` 运行 `custom_tool`（Codex code-mode custom `exec`）也 PASS（2 轮请求，最终 `E2E_CUSTOM_TOOL_OK`；mock 默认端口为错开的 18090）。本地模式 5 个场景同样全部 PASS。
 - **待人工确认的边界**：本机 Docker Hub 直连受限且默认镜像站 `docker.aityp.com` 返回 401，验证时从可用镜像站拉取 `node:24-slim` 后打标准标签完成构建；Dockerfile/Compose 未写死私有镜像，目标环境可按 docs/deployment.md 配置 npm 源或导入镜像。远程压缩、`response.incomplete`、真实上游模型对 custom 包装与 `reasoning_field` 的适配仍按第 13 节作为已知边界，由真实渠道验收。

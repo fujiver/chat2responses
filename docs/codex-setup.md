@@ -93,15 +93,45 @@ export CHAT2RESPONSES_API_KEY="unused"
 ## 4. 模型名与上游映射
 
 - Codex 只认识一个模型名：`config.toml` 的 `model` / 命令行指定的模型；它必须等于某个 `models[].name`。
-- 请求到达网关后，对每个候选渠道使用 `channel.upstream_model`（缺省或空串时为下游模型名）调用上游 `POST {base_url}/chat/completions`。因此下游模型名与上游真实模型名解耦，例如 `gpt-5.1-codex-mini` → `deepseek-v4-pro`。
-- 同一模型可配多个渠道：`priority` 数字越小越先尝试；同一 `priority` 内按 `weight` 平滑加权轮询分摊流量；只有首个可见增量之前的失败（建连失败、超时、408/429/5xx、首字前流中断或非法响应）才会切换到下一候选。`enabled: false` 的渠道不参与。
+- 请求到达网关后，对每个 `api_format: chat` 候选渠道使用 `channel.upstream_model`（缺省或空串时为下游模型名）调用上游 `POST {base_url}/chat/completions`；`api_format: responses` 渠道调用 `POST {base_url}/responses` 并透传（见 4.1）。因此下游模型名与上游真实模型名解耦，例如 `gpt-5.1-codex-mini` → `deepseek-v4-pro`。
+- 同一模型可配多个渠道：`priority` 数字越小越先尝试；同一 `priority` 内按 `weight` 平滑加权轮询分摊流量；只有在首字前失败（chat 为首个可见增量之前、responses 为首个非空响应体字节之前；含建连失败、超时、408/429/5xx、首字前流中断或非法响应）才会切换到下一候选。`enabled: false` 的渠道不参与。
 - 切换到另一个模型：把 `config.toml` 的 `model` 改成另一个 `models[].name`（例如上面的 `gpt-5.1-codex`）后重新启动 Codex 即可，无需新增 provider。
 - 若要接多个不同的网关实例，可再定义一组 `[model_providers.<name>]`，并把 `model_provider` 指向其中一个。
 - `GET /v1/models` 会转接各启用渠道的 `GET {base_url}/models`（合并、去重后返回），因此看到的是**上游模型名**，不保证等于 YAML 中可路由的 `models[].name`。核对 Codex 可用模型名仍以 YAML `models[].name` 为准；Codex 主流程不依赖该端点。
 
+### 4.1 上游格式：`api_format: chat` / `responses`
+
+每个渠道新增可选字段 `api_format`，默认 `chat`：
+
+```yaml
+models:
+  - name: "deepseek-flash"            # 下游/Codex 请求里的 model
+    channels:
+      - id: "native-responses"        # 上游原生 Responses API
+        api_format: "responses"
+        base_url: "https://api.example.com/v1"
+        api_key: "${UPSTREAM_API_KEY}"
+        upstream_model: "DeepSeek-V4.1-Flash"
+        priority: 0
+        weight: 1
+      - id: "chat-fallback"           # 可选的 Chat 兼容上游（可混用）
+        api_format: "chat"
+        base_url: "https://chat.example.com/v1"
+        api_key: "${UPSTREAM_CHAT_KEY}"
+        upstream_model: "DeepSeek-V4.1-Flash"
+        priority: 1
+        weight: 1
+```
+
+- `api_format: "chat"`：走上游 `/chat/completions`，由网关做 Responses↔Chat 转换（工具扁平化、SSE 转事件等）；`include_usage`、`max_tokens_field`、`reasoning_field` 等仅在此模式生效。
+- `api_format: "responses"`：网关把 Codex 的请求体（只把 `model` 替换为 `upstream_model`，缺省则保持原模型名）原样 POST 到 `{base_url}/responses`；上游的状态码、`Content-Type` 与 JSON/SSE 字节直接透传，**不改写 SSE 事件、不扁平化工具名、不剥离 `previous_response_id`/`store` 等字段**。因此 Codex 的 `function`、`namespace`、`custom` 等工具能否使用，完全取决于上游 Responses 实现是否原生支持。
+- 同一模型可同时配置 chat 与 responses 渠道：路由按 `priority`/`weight` 统一排序；某渠道在首字前失败会尝试下一候选（即使改变格式）。只有实际尝试到 chat 渠道时才把请求转换为 Chat；如果请求无法转换为 Chat（例如带 `previous_response_id` 且先遇到 chat 渠道），网关仍会继续尝试后续 responses 渠道。
+- responses 渠道透传成功后若流中途断开，网关只终止下游连接，不会注入 `response.failed`；上游自己发送的事件原样到达。非流式 responses 响应会先收齐上游 body 再回传，收集中途失败仍返回 JSON 错误 envelope。
+- `GET /v1/models` 对两种格式渠道一致：请求 `{base_url}/models` 并合并去重；responses 上游需要提供该端点才能被列出。
+
 ## 5. 工具兼容范围
 
-网关按 Responses 协议接收工具定义，并在发往 Chat 上游时做名称扁平化，返回时还原。Codex 常见工具在兼容范围内：
+以下转换规则适用于 `api_format: chat` 渠道：网关按 Responses 协议接收工具定义，并在发往 Chat 上游时做名称扁平化，返回时还原。`api_format: responses` 渠道不做这类转换，工具定义与工具调用原样透传给上游/下游。Codex 常见工具在 Chat 转换模式下：
 
 | Codex / Responses 侧 | 网关处理 |
 | --- | --- |

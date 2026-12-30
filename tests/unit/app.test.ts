@@ -117,6 +117,7 @@ async function waitUntil<T>(
 
 const BASE_CHANNEL: ChannelConfig = {
   id: "primary",
+  apiFormat: "chat",
   baseUrl: "https://upstream.invalid/v1",
   apiKey: "sk-upstream-not-used",
   upstreamModel: null,

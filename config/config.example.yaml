@@ -18,7 +18,8 @@ models:
     channels:
       # 主渠道：priority 数字越小越优先；同 priority 内按 weight 加权轮询。
       - id: "primary"
-        base_url: "https://api.example.com/v1"   # 网关会自动追加 /chat/completions
+        api_format: "chat"                       # chat = OpenAI Chat Completions；responses = 上游原生 Responses API（请求/SSE 直接透传）
+        base_url: "https://api.example.com/v1"   # 网关会自动追加 /chat/completions（api_format=responses 时追加 /responses）
         api_key: "sk-upstream-change-me"
         upstream_model: "deepseek-v4-pro"        # 不填则使用下游模型名
         priority: 0
@@ -29,13 +30,14 @@ models:
         connect_timeout_sec: 10
         first_byte_timeout_sec: 60
         idle_timeout_sec: 120
-        include_usage: true                      # 请求 stream_options.include_usage
-        max_tokens_field: "max_tokens"           # 或 "max_completion_tokens"
-        reasoning_field: "reasoning_content"     # 上游推理字段名；null 表示忽略
+        include_usage: true                      # 仅 chat：请求 stream_options.include_usage
+        max_tokens_field: "max_tokens"           # 仅 chat：或 "max_completion_tokens"
+        reasoning_field: "reasoning_content"     # 仅 chat：上游推理字段名；null 表示忽略
         extra_headers: {}                        # 追加到上游请求的 HTTP 头
         extra_body: {}                           # 追加到上游 Chat 请求体的供应商参数
       # 备用渠道：主渠道在建连失败、超时、429 或 5xx 时，且尚未向下游发出可见内容前启用。
       - id: "backup"
+        api_format: "chat"
         base_url: "https://backup.example.com/v1"
         api_key: "sk-upstream-backup-change-me"
         upstream_model: "deepseek-v4-pro"
@@ -47,3 +49,19 @@ models:
         reasoning_field: "reasoning_content"
         extra_headers: {}
         extra_body: {}
+      # 原生 Responses 上游示例（同一模型下可与 chat 渠道混用，按 priority/weight 统一排序）：
+      # - id: "responses-primary"
+      #   api_format: "responses"
+      #   base_url: "https://api.example.com/v1"   # 网关自动追加 /responses
+      #   api_key: "sk-upstream-responses-change-me"
+      #   upstream_model: "deepseek-v4-pro"        # 仅改写下游请求体里的 model，其余字段原样透传
+      #   priority: 0                              # 越小越优先；首字前失败会按顺序尝试下一渠道
+      #   weight: 1
+      #   enabled: true
+      #   auth_header: "Authorization"
+      #   auth_prefix: "Bearer "
+      #   connect_timeout_sec: 10
+      #   first_byte_timeout_sec: 60
+      #   idle_timeout_sec: 120
+      #   extra_headers: {}
+      #   extra_body: {}                           # 仅填充下游请求中不存在的键

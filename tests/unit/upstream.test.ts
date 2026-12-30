@@ -3,13 +3,15 @@ import type { AddressInfo } from "node:net";
 import { TextDecoder } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AppConfig, ChannelConfig } from "../../src/config.js";
-import { UpstreamError } from "../../src/errors.js";
+import { GatewayError, UpstreamError } from "../../src/errors.js";
 import type { ChatChunk, ToolCallDelta } from "../../src/protocol/types.js";
 import { ToolRegistry } from "../../src/protocol/types.js";
 import { Router } from "../../src/router.js";
 import {
   UpstreamClient,
+  type NegotiatedRequest,
   type OpenedStream,
+  type OpenedResponsesStream,
   type UpstreamBodyLike,
   type UpstreamClientOptions,
   type UpstreamRequestOptions,
@@ -130,6 +132,7 @@ function makeChannel(
 ): ChannelConfig {
   return {
     id,
+    apiFormat: "chat",
     baseUrl,
     apiKey: "sk-test-secret",
     upstreamModel: "upstream-model",
@@ -2019,5 +2022,458 @@ describe("UpstreamClient listModels", () => {
       status: 503,
       code: "upstream_unavailable",
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Dual-format negotiation (chat / responses pass-through)
+// ---------------------------------------------------------------------------
+
+async function readBytes(chunks: AsyncIterable<Uint8Array>): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  for await (const chunk of chunks) parts.push(Buffer.from(chunk));
+  return Buffer.concat(parts);
+}
+
+describe("UpstreamClient openNegotiated", () => {
+  it("passes raw Responses requests to {baseUrl}/responses, mapping only the model and relaying raw SSE bytes", async () => {
+    const channel = makeChannel("resp", "https://resp.test/v1", {
+      apiFormat: "responses",
+      upstreamModel: "upstream-resp-model",
+      apiKey: "sk-resp",
+      extraHeaders: { "X-Resp": "1" },
+    });
+    const rawSse = Buffer.from(
+      [
+        'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_up"}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":1,"delta":"hi"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_up","status":"completed","output":[]}}\n\n',
+      ].join(""),
+      "utf8",
+    );
+    const upstreamBody = new FakeBody([
+      new Uint8Array(0),
+      rawSse.subarray(0, 13),
+      rawSse.subarray(13),
+    ]);
+    let capturedUrl = "";
+    let capturedOptions: UpstreamRequestOptions | undefined;
+    const client = createClient(makeConfig(channel), {
+      request: async (url, options) => {
+        capturedUrl = url;
+        capturedOptions = options;
+        const response = fakeResponse(upstreamBody, 200);
+        response.headers = { "content-type": "text/event-stream; charset=utf-8" };
+        return response;
+      },
+    });
+    const rawBody: Record<string, unknown> = {
+      model: "test-model",
+      stream: true,
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      instructions: "keep me",
+      previous_response_id: "resp_prev",
+      store: true,
+      custom_extra: { nested: true },
+    };
+    let chatPlanCalls = 0;
+    const input: NegotiatedRequest = {
+      model: "test-model",
+      stream: true,
+      rawBody,
+      makeChatPlan: () => {
+        chatPlanCalls += 1;
+        throw new Error("chat plan must not be built for responses channels");
+      },
+    };
+
+    const opened = await client.openNegotiated(input);
+
+    expect(opened.kind).toBe("responses");
+    if (opened.kind !== "responses") throw new Error("expected a responses stream");
+    expect(opened.channel.id).toBe("resp");
+    expect(opened.statusCode).toBe(200);
+    expect(opened.contentType).toBe("text/event-stream; charset=utf-8");
+    expect((await readBytes(opened.chunks)).equals(rawSse)).toBe(true);
+    expect(upstreamBody.destroyed).toBe(true);
+    expect(chatPlanCalls).toBe(0);
+
+    expect(capturedUrl).toBe("https://resp.test/v1/responses");
+    expect(capturedOptions!.method).toBe("POST");
+    expect(capturedOptions!.headers.Authorization).toBe("Bearer sk-resp");
+    expect(capturedOptions!.headers["X-Resp"]).toBe("1");
+    expect(capturedOptions!.headers.Accept).toBe("text/event-stream");
+    expect(capturedOptions!.headers["Content-Type"]).toBe("application/json");
+    expect(JSON.parse(capturedOptions!.body!)).toEqual({
+      ...rawBody,
+      model: "upstream-resp-model",
+    });
+    await opened.close();
+    await opened.close();
+  });
+
+  it("uses JSON accept headers for non-streaming responses channels and keeps raw JSON bytes", async () => {
+    const channel = makeChannel("resp", "https://resp.test/v1", {
+      apiFormat: "responses",
+      upstreamModel: null,
+      extraBody: { reasoning: { effort: "high" } },
+      apiKey: "sk-resp",
+    });
+    const rawJson = Buffer.from(
+      JSON.stringify({ id: "resp_up", object: "response", status: "completed", output: [] }),
+      "utf8",
+    );
+    let capturedOptions: UpstreamRequestOptions | undefined;
+    const client = createClient(makeConfig(channel), {
+      request: async (_url, options) => {
+        capturedOptions = options;
+        const response = fakeResponse(new FakeBody([rawJson]), 200);
+        response.headers = { "content-type": "application/json" };
+        return response;
+      },
+    });
+    const rawBody: Record<string, unknown> = {
+      model: "test-model",
+      input: "hi",
+      stream: false,
+      instructions: "keep me",
+    };
+
+    const opened = await client.openNegotiated({
+      model: "test-model",
+      stream: false,
+      rawBody,
+      makeChatPlan: () => {
+        throw new Error("chat plan must not be built");
+      },
+    });
+
+    expect(opened.kind).toBe("responses");
+    if (opened.kind !== "responses") throw new Error("expected a responses stream");
+    expect(opened.contentType).toBe("application/json");
+    expect((await readBytes(opened.chunks)).equals(rawJson)).toBe(true);
+    expect(capturedOptions!.headers.Accept).toBe("application/json");
+    expect(JSON.parse(capturedOptions!.body!)).toEqual({
+      reasoning: { effort: "high" },
+      ...rawBody,
+    });
+  });
+
+  it("fails over from a responses channel to a chat channel and only then builds the Chat plan", async () => {
+    const responses = makeChannel("resp-primary", "https://resp.test/v1", {
+      apiFormat: "responses",
+      priority: 0,
+    });
+    const chat = makeChannel("chat-backup", "https://chat.test/v1", { priority: 1 });
+    const calls: string[] = [];
+    const chatSse = sseEvent(chatDelta({ content: "FROM_CHAT" })) + DONE;
+    const client = createClient(makeConfig(responses, chat), {
+      request: async (url) => {
+        calls.push(url);
+        if (url === "https://resp.test/v1/responses") {
+          return fakeResponse(new FakeBody(["busy"]), 503);
+        }
+        if (url === "https://chat.test/v1/chat/completions") {
+          return fakeResponse(new FakeBody([chatSse]));
+        }
+        throw new Error(`unexpected URL ${url}`);
+      },
+    });
+    let chatPlanCalls = 0;
+    const opened = await client.openNegotiated({
+      model: "test-model",
+      stream: true,
+      rawBody: { model: "test-model", input: "hi", stream: true },
+      makeChatPlan: () => {
+        chatPlanCalls += 1;
+        return makePlan({ stream: true });
+      },
+    });
+
+    expect(calls).toEqual([
+      "https://resp.test/v1/responses",
+      "https://chat.test/v1/chat/completions",
+    ]);
+    expect(chatPlanCalls).toBe(1);
+    expect(opened.kind).toBe("chat");
+    if (opened.kind !== "chat") throw new Error("expected a chat stream");
+    const chunks = await readAll(opened.stream);
+    expect(chunks.map((chunk) => chunk.contentDelta).join("")).toContain("FROM_CHAT");
+    await opened.stream.close();
+  });
+
+  it("fails over from a chat channel to a responses channel and relays its raw body", async () => {
+    const chat = makeChannel("chat-primary", "https://chat.test/v1", { priority: 0 });
+    const responses = makeChannel("resp-backup", "https://resp.test/v1", {
+      apiFormat: "responses",
+      priority: 1,
+    });
+    const rawSse = Buffer.from(
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"FROM_RESP"}\n\n',
+      "utf8",
+    );
+    const calls: string[] = [];
+    const client = createClient(makeConfig(chat, responses), {
+      request: async (url) => {
+        calls.push(url);
+        if (url === "https://chat.test/v1/chat/completions") {
+          return fakeResponse(new FakeBody(["busy"]), 503);
+        }
+        if (url === "https://resp.test/v1/responses") {
+          const response = fakeResponse(new FakeBody([rawSse]), 200);
+          response.headers = { "content-type": "text/event-stream" };
+          return response;
+        }
+        throw new Error(`unexpected URL ${url}`);
+      },
+    });
+    let chatPlanCalls = 0;
+    const opened = await client.openNegotiated({
+      model: "test-model",
+      stream: true,
+      rawBody: { model: "test-model", input: "hi", stream: true },
+      makeChatPlan: () => {
+        chatPlanCalls += 1;
+        return makePlan({ stream: true });
+      },
+    });
+
+    expect(calls).toEqual([
+      "https://chat.test/v1/chat/completions",
+      "https://resp.test/v1/responses",
+    ]);
+    expect(chatPlanCalls).toBe(1);
+    expect(opened.kind).toBe("responses");
+    if (opened.kind !== "responses") throw new Error("expected a responses stream");
+    expect((await readBytes(opened.chunks)).equals(rawSse)).toBe(true);
+  });
+
+  it("skips Chat-incompatible requests for chat channels and serves them from a later responses channel", async () => {
+    const chat = makeChannel("chat-primary", "https://chat.test/v1", { priority: 0 });
+    const responses = makeChannel("resp-backup", "https://resp.test/v1", {
+      apiFormat: "responses",
+      priority: 1,
+    });
+    const rawBody = Buffer.from(
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_prev_ok"}}\n\n',
+      "utf8",
+    );
+    const calls: string[] = [];
+    const client = createClient(makeConfig(chat, responses), {
+      request: async (url) => {
+        calls.push(url);
+        const response = fakeResponse(new FakeBody([rawBody]), 200);
+        response.headers = { "content-type": "text/event-stream" };
+        return response;
+      },
+    });
+    let chatPlanCalls = 0;
+    const opened = await client.openNegotiated({
+      model: "test-model",
+      stream: true,
+      rawBody: {
+        model: "test-model",
+        input: "hi",
+        stream: true,
+        previous_response_id: "resp_prev",
+      },
+      makeChatPlan: () => {
+        chatPlanCalls += 1;
+        throw new GatewayError("'previous_response_id' is not supported.", {
+          statusCode: 400,
+          code: "invalid_request",
+          param: "previous_response_id",
+        });
+      },
+    });
+
+    expect(chatPlanCalls).toBe(1);
+    expect(calls).toEqual(["https://resp.test/v1/responses"]);
+    expect(opened.kind).toBe("responses");
+    if (opened.kind !== "responses") throw new Error("expected a responses stream");
+    expect((await readBytes(opened.chunks)).equals(rawBody)).toBe(true);
+  });
+
+  it("propagates Chat translation failures when no responses channel accepts the raw request", async () => {
+    const chat = makeChannel("chat", "https://chat.test/v1");
+    const calls: string[] = [];
+    const client = createClient(makeConfig(chat), {
+      request: async (url) => {
+        calls.push(url);
+        return fakeResponse(new FakeBody(["never"]), 200);
+      },
+    });
+    const error = await captureError(
+      client.openNegotiated({
+        model: "test-model",
+        stream: true,
+        rawBody: { model: "test-model", input: "hi", stream: true },
+        makeChatPlan: () => {
+          throw new GatewayError("translation failed", {
+            statusCode: 400,
+            code: "invalid_request",
+            param: "input",
+          });
+        },
+      }),
+    );
+
+    expect(error).toBeInstanceOf(GatewayError);
+    expect((error as GatewayError).statusCode).toBe(400);
+    expect((error as GatewayError).param).toBe("input");
+    expect(calls).toEqual([]);
+  });
+
+  it("does not fail over on a non-retryable 4xx from a responses channel", async () => {
+    const responses = makeChannel("resp-primary", "https://resp.test/v1", {
+      apiFormat: "responses",
+      priority: 0,
+    });
+    const chat = makeChannel("chat-backup", "https://chat.test/v1", { priority: 1 });
+    const calls: string[] = [];
+    let chatPlanCalls = 0;
+    const client = createClient(makeConfig(responses, chat), {
+      request: async (url) => {
+        calls.push(url);
+        return fakeResponse(new FakeBody(["bad request"]), 400);
+      },
+    });
+    const error = (await captureError(
+      client.openNegotiated({
+        model: "test-model",
+        stream: true,
+        rawBody: { model: "test-model", input: "hi", stream: true },
+        makeChatPlan: () => {
+          chatPlanCalls += 1;
+          return makePlan();
+        },
+      }),
+    )) as UpstreamError;
+
+    expect(error).toBeInstanceOf(UpstreamError);
+    expect({ status: error.statusCode, code: error.code }).toEqual({
+      status: 400,
+      code: "upstream_bad_request",
+    });
+    expect(calls).toEqual(["https://resp.test/v1/responses"]);
+    expect(chatPlanCalls).toBe(0);
+  });
+
+  it("fails over to the next responses channel when the first byte times out", async () => {
+    const slow = makeChannel("slow", "https://slow.test/v1", {
+      apiFormat: "responses",
+      priority: 0,
+      firstByteTimeoutSec: 0.03,
+    });
+    const fast = makeChannel("fast", "https://fast.test/v1", {
+      apiFormat: "responses",
+      priority: 1,
+    });
+    const rawBody = Buffer.from('data: {"type":"response.completed"}\n\n', "utf8");
+    const calls: string[] = [];
+    const client = createClient(makeConfig(slow, fast), {
+      request: async (url, options) => {
+        calls.push(url);
+        if (url.startsWith("https://slow.test/")) {
+          return await new Promise<UpstreamResponseLike>((_resolve, reject) => {
+            const abort = (): void => {
+              const error = new Error("aborted");
+              error.name = "AbortError";
+              reject(error);
+            };
+            if (options.signal.aborted) abort();
+            else options.signal.addEventListener("abort", abort, { once: true });
+          });
+        }
+        const response = fakeResponse(new FakeBody([rawBody]), 200);
+        response.headers = { "content-type": "text/event-stream" };
+        return response;
+      },
+    });
+
+    const opened = await client.openNegotiated({
+      model: "test-model",
+      stream: true,
+      rawBody: { model: "test-model", input: "hi", stream: true },
+      makeChatPlan: () => {
+        throw new Error("no chat channel in this config");
+      },
+    });
+
+    expect(calls).toEqual([
+      "https://slow.test/v1/responses",
+      "https://fast.test/v1/responses",
+    ]);
+    expect(opened.kind).toBe("responses");
+    if (opened.kind !== "responses") throw new Error("expected a responses stream");
+    expect(opened.channel.id).toBe("fast");
+    expect((await readBytes(opened.chunks)).equals(rawBody)).toBe(true);
+  });
+
+  it("surfaces a mid-stream raw failure after the first byte as upstream_stream_error", async () => {
+    const channel = makeChannel("resp", "https://resp.test/v1", { apiFormat: "responses" });
+    let destroyed = false;
+    const failingBody: UpstreamBodyLike = {
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          yield Buffer.from("first");
+          throw new Error("socket reset by peer");
+        })();
+      },
+      destroy() {
+        destroyed = true;
+      },
+    };
+    const client = createClient(makeConfig(channel), {
+      request: async () => {
+        const response = fakeResponse(failingBody, 200);
+        response.headers = { "content-type": "text/event-stream" };
+        return response;
+      },
+    });
+    const opened = await client.openNegotiated({
+      model: "test-model",
+      stream: true,
+      rawBody: { model: "test-model", input: "hi", stream: true },
+      makeChatPlan: () => {
+        throw new Error("chat plan must not be built");
+      },
+    });
+    if (opened.kind !== "responses") throw new Error("expected a responses stream");
+    const iterator = opened.chunks[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    expect(Buffer.from(first.value!).toString("utf8")).toBe("first");
+
+    const error = (await captureError(iterator.next())) as UpstreamError;
+    expect(error).toBeInstanceOf(UpstreamError);
+    expect({ status: error.statusCode, code: error.code }).toEqual({
+      status: 502,
+      code: "upstream_stream_error",
+    });
+    expect(destroyed).toBe(true);
+    await opened.close();
+    await opened.close();
+  });
+
+  it("chat-only open() ignores responses-format channels", async () => {
+    const responses = makeChannel("resp-primary", "https://resp.test/v1", {
+      apiFormat: "responses",
+      priority: 0,
+    });
+    const chat = makeChannel("chat-backup", "https://chat.test/v1", { priority: 1 });
+    const calls: string[] = [];
+    const chatSse = sseEvent(chatDelta({ content: "CHAT_ONLY" })) + DONE;
+    const client = createClient(makeConfig(responses, chat), {
+      request: async (url) => {
+        calls.push(url);
+        return fakeResponse(new FakeBody([chatSse]));
+      },
+    });
+
+    const opened = await client.open(makePlan());
+    const chunks = await readAll(opened);
+
+    expect(calls).toEqual(["https://chat.test/v1/chat/completions"]);
+    expect(chunks.map((chunk) => chunk.contentDelta).join("")).toContain("CHAT_ONLY");
   });
 });

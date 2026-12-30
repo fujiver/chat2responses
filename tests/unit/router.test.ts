@@ -6,6 +6,7 @@ import { Router } from "../../src/router.js";
 function channel(id: string, overrides: Partial<ChannelConfig> = {}): ChannelConfig {
   return {
     id,
+    apiFormat: "chat",
     baseUrl: `https://${id}.test/v1`,
     apiKey: "sk-channel-secret",
     upstreamModel: null,

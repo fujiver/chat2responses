@@ -127,9 +127,30 @@ export interface OpenedStream {
   readonly chunks: AsyncIterable<ChatChunk>;
   close(): Promise<void>;
 }
+export interface NegotiatedRequest {
+  model: string;
+  stream: boolean;
+  rawBody: Record<string, unknown>;      // 下游 Responses JSON，原样传入，不得修改
+  makeChatPlan: () => RequestPlan | Promise<RequestPlan>; // 仅实际尝试 chat 渠道时调用；可抛 GatewayError
+}
+export interface OpenedChatStream {
+  readonly kind: "chat";
+  readonly plan: RequestPlan;
+  readonly stream: OpenedStream;
+}
+export interface OpenedResponsesStream {
+  readonly kind: "responses";
+  readonly channel: ChannelConfig;
+  readonly statusCode: number;           // 上游 2xx 状态码
+  readonly contentType: string | null;    // 上游 content-type
+  readonly chunks: AsyncIterable<Uint8Array>; // 原始 body 字节，首个非空 chunk 已预读
+  close(): Promise<void>;
+}
+export type OpenedNegotiatedStream = OpenedChatStream | OpenedResponsesStream;
 export class UpstreamClient {
   constructor(config: AppConfig, options?: UpstreamClientOptions);
-  open(plan: RequestPlan): Promise<OpenedStream>;
+  open(plan: RequestPlan): Promise<OpenedStream>; // 仅 chat 格式渠道
+  openNegotiated(input: NegotiatedRequest): Promise<OpenedNegotiatedStream>;
   listModels(): Promise<Record<string, unknown>>; // 转接各启用上游的 GET {baseUrl}/models
   updateConfig(config: AppConfig): void; // 热重载：原子替换配置与 Router，供后续新请求使用
   close(): Promise<void>;
@@ -139,13 +160,18 @@ export class UpstreamClient {
 要求如下：
 
 - 路由：未知模型 → `ModelNotFoundError`；模型存在但无 enabled 渠道 → `NoChannelAvailableError`。`candidates` 返回快照副本（修改返回值不影响内部状态/配置）：按 `priority` 升序分组；组内用 nginx 式平滑加权轮询选第一个，其余按 weight 降序、配置顺序稳定排序；再拼下一优先级组。每个优先级组每次调用推进一步 SWRR（状态按 model 维护、并发安全）。权重 3:1 的期望起始序列为 `A,A,B,A`。
-- 上游：`POST {channel.baseUrl}/chat/completions`，`Accept: text/event-stream`、`Content-Type: application/json`、鉴权头（`authHeader: authPrefix + apiKey`，apiKey 为空则不发）、`extraHeaders`（同名受控头优先），通过 undici（或等价可流式读取的实现）发送。
-- 请求体：先放 `channel.extraBody`，再复制 `plan.chatPayload`，最后设置 `model = channel.upstreamModel ?? plan.model`、`stream = true`、`stream_options = {include_usage:true}`（仅 includeUsage）、按 `channel.maxTokensField` 放 `max_tokens`/`max_completion_tokens`（maxOutputTokens 非空时）；不得修改 plan；残留的 `stream_options` 与 token 字段不要透传。
+- chat 上游：`POST {channel.baseUrl}/chat/completions`，`Accept: text/event-stream`、`Content-Type: application/json`、鉴权头（`authHeader: authPrefix + apiKey`，apiKey 为空则不发）、`extraHeaders`（同名受控头优先），通过 undici（或等价可流式读取的实现）发送。仅 `apiFormat === "chat"`（未设置按 chat 处理）的渠道走这里。
+- chat 请求体：先放 `channel.extraBody`，再复制 `plan.chatPayload`，最后设置 `model = channel.upstreamModel ?? plan.model`、`stream = true`、`stream_options = {include_usage:true}`（仅 includeUsage）、按 `channel.maxTokensField` 放 `max_tokens`/`max_completion_tokens`（maxOutputTokens 非空时）；不得修改 plan；残留的 `stream_options` 与 token 字段不要透传。
 - SSE 解析：增量 UTF-8 解码，逐事件惰性处理；支持 data 多行合并、CRLF、注释/event/id、`[DONE]`、EOF 无空行尾事件、usage-only 尾块、空 choices、role-only/keepalive（跳过）、`reasoningField` 可配（null 关闭）、`tool_calls` 增量（id/name 首次非空、arguments 累加）、chunk 顶层 reasoning 兜底、内嵌 `error` 对象、200 但非 SSE 的响应。**必须逐事件产出**：同一网络读取里出现“可见 content 后紧跟内嵌 error”时，先让消费方拿到 content，下一次迭代才抛错；不能在 open 预读阶段吞掉已解析的 content。
-- `open(plan)`：按候选顺序尝试，每个渠道最多一次；直到拿到第一个可见 ChatChunk（content/reasoning 非空、tool_call delta、finish_reason 或 usage）才 resolve；空 role-only/keepalive 跳过。此前的连接错误、超时、HTTP 408/429/5xx、流早断/内嵌 error/非法 SSE 都关闭该渠道连接并转下一候选。非可转移 4xx 不转移，立即映射为下游错误。返回之后流内错误不换渠道，由 `chunks` 迭代抛 `UpstreamError`。
-- 超时：`connectTimeoutSec` 用于建连（可用 undici Agent connect timeout 等等价实现）；`firstByteTimeoutSec` 覆盖“发起请求（含建连/等响应头）到首个可见 chunk”；`idleTimeoutSec` 覆盖流建立后相邻可见 chunk 的等待（role-only/keepalive 不重置 idle）。超时必须真正取消请求/读取，不能泄漏 socket/定时器。
+- `open(plan)`：仅在所有候选中筛选 `apiFormat === "chat"` 的渠道按顺序尝试（responses 渠道不参与）；每个渠道最多一次；直到拿到第一个可见 ChatChunk（content/reasoning 非空、tool_call delta、finish_reason 或 usage）才 resolve；空 role-only/keepalive 跳过。此前的连接错误、超时、HTTP 408/429/5xx、流早断/内嵌 error/非法 SSE 都关闭该渠道连接并转下一候选。非可转移 4xx 不转移，立即映射为下游错误。返回之后流内错误不换渠道，由 `chunks` 迭代抛 `UpstreamError`。
+- `openNegotiated(input)`：按 `router.candidates(input.model)` 的完整顺序（两种格式统一按优先级/权重）逐个尝试，每个渠道最多一次。`apiFormat === "responses"`：
+  - URL 为 `POST {baseUrl}/responses`，请求头沿用 `extraHeaders` + 渠道鉴权头（`authHeader: authPrefix + apiKey`），并设置 `Accept: text/event-stream`（`input.stream === true`）或 `application/json`，`Content-Type: application/json`；不转发下游请求头（包括下游 Authorization）。
+  - 请求体为 `{...channel.extraBody, ...input.rawBody, model: channel.upstreamModel ?? input.model}`：下游原始 Responses JSON 原样保留（含 `previous_response_id`、`store`、`instructions`、tools、未知字段等），只按渠道映射 `model`；`extraBody` 只补下游未提供的键；不得修改 `input.rawBody`。
+  - 仅接受上游 2xx 且读到**首个非空 body chunk** 后才算打开成功（0 长度 chunk 跳过，流在首字节前结束算可转移失败）。返回原始字节流、2xx 状态码与上游 `Content-Type`；不解析、不改写 SSE/JSON。此前的连接错误、超时、408/429/5xx、首字节前断流/错误均关闭该渠道并转下一候选；不可转移 4xx 立即映射为下游错误，不换渠道。返回后流中错误不再换渠道，由原始 `chunks` 抛出（`UpstreamError` 502 `upstream_stream_error` 或 504 `upstream_timeout`）；空闲超时按 `idleTimeoutSec` 实测并释放连接。
+  - `apiFormat === "chat"`：仅在真正尝试到 chat 候选时**惰性**调用一次 `input.makeChatPlan()`；转换抛 `GatewayError` 时跳过所有 chat 候选（不发起 chat 上游请求），继续尝试后续 responses 候选（它们直接接收 rawBody）。若最终没有任何渠道成功：有上游可转移失败则按 `allChannelsFailed` 返回；否则存在转换错误则抛该转换错误；否则 `NoChannelAvailableError`。`openNegotiated` 使用返回时的 Router 候选快照，`updateConfig` 后新调用使用新配置。
+- 超时：`connectTimeoutSec` 用于建连；`firstByteTimeoutSec` 在 chat 上覆盖“发起请求（含建连/等响应头）到首个可见 ChatChunk”，在 responses 上覆盖“发起请求到首个非空 body 字节”（含响应头与首字节等待）；`idleTimeoutSec` 覆盖流建立后相邻可见 chunk/字节块的等待（chat 的 role-only/keepalive 不重置 idle）。超时必须真正取消请求/读取，不能泄漏 socket/定时器。
 - 错误映射：首字前不可转移：上游 400 → `GatewayError(400, code:"upstream_bad_request", errorType:"invalid_request_error")`；401/403 → `UpstreamError(502, code:"upstream_auth_error")`；404 → `UpstreamError(404, code:"upstream_model_not_found", errorType:"invalid_request_error")`；其它 4xx → `GatewayError(400, code:"upstream_rejected", errorType:"invalid_request_error")`。候选耗尽：纯 429 → `UpstreamError(429, code:"rate_limit_exceeded")`；纯超时 → 504 `upstream_timeout`；其余 → 502 `upstream_unavailable`；`errorType:"server_error"`、`retryable:false`。消息可含渠道 id/上游状态码/截断摘要，必须脱敏 apiKey，不得整段回传上游 body。流中/后续错误用 `UpstreamError(502, code:"upstream_stream_error")`；流中 idle 用 504 `upstream_timeout`。200 非 SSE 可视为可转移失败（code `upstream_bad_response` 等）。
-- `OpenedStream.close()`、`UpstreamClient.close()` 幂等；失败尝试、正常结束、提前关闭都要释放连接/定时器。`chunks` 迭代结束或被 `return()` 时应自行清理资源。
+- `OpenedStream.close()`、`OpenedResponsesStream.close()`、`UpstreamClient.close()` 幂等；失败尝试、正常结束、提前关闭都要释放连接/定时器/Agent。`chunks` 迭代结束或被 `return()` 时应自行清理资源。
 - 热重载：`updateConfig(config)` 同步、原子地替换内部配置与 Router。新请求使用新渠道/新上游凭据；已打开的流和在途 `open` 继续使用旧 channel/连接直到自然结束，不被打断；无效配置由 API 层在调用前拦截（updateConfig 只接收校验通过的新 AppConfig）。重复重载不能泄漏 Agent/连接/定时器（可按请求/流创建并随关闭清理，或退役旧 Agent 待无引用后关闭）。`close()` 负责最终全部清理。
 - `listModels()`：对当前配置中所有 enabled 渠道（按 endpoint+凭据+extraHeaders 去重，保持配置顺序）并发 `GET {baseUrl}/models`（沿用该渠道 `authHeader/authPrefix/apiKey` 与 `extraHeaders`，`Accept: application/json`，不带请求体）；连接/总耗时受该渠道 `connectTimeoutSec` 与 `firstByteTimeoutSec` 约束，连接与临时 Agent 必须清理。把各成功响应的 `data` 数组合并、按模型 `id` 去重（先出现者保留）、最终返回 `{object:"list", data:[...]}`；单个渠道失败（HTTP 非 2xx、超时、连接错误、非 JSON、缺少 `data` 数组、响应过大）跳过，只要至少一个成功就返回结果。全部失败时抛 `UpstreamError`：全部超时→504 `upstream_timeout`；全部 429→429 `rate_limit_exceeded`；全部 401/403→502 `upstream_auth_error`；其它→502 `upstream_unavailable`；消息只含渠道 id/HTTP 状态摘要，不能包含上游响应体。无启用渠道→503 `no_channel_available`；client 已关闭→503 `upstream_unavailable`。`updateConfig` 之后新调用必须使用新配置；在途 `listModels` 使用调用开始时的配置快照。
 - 测试（`tests/unit/router.test.ts`、`tests/unit/upstream.test.ts`）：用本地临时 HTTP 服务器（`node:http` 监听 `127.0.0.1:0`、chunked 响应、可控延迟/中断）或注入实现；不得访问公网或真实密钥。覆盖上述路由、请求构造、SSE 解析、逐事件惰性产物（同一读取 content+error）、转移、超时与清理。测试不要求模拟 TCP 黑洞。
@@ -156,6 +182,7 @@ export class UpstreamClient {
 // src/app.ts
 export interface UpstreamLike {
   open(plan: RequestPlan): Promise<OpenedStream>;
+  openNegotiated?(input: NegotiatedRequest): Promise<OpenedNegotiatedStream>; // 真实 UpstreamClient 实现；缺省走旧的先转换再 open 路径（仅 chat fake）
   listModels?(): Promise<Record<string, unknown>>; // 实现时 /v1/models 转接上游；省略则回退静态配置列表（仅测试 fake 用）
   updateConfig?(config: AppConfig): void; // 热重载时调用；fake 未实现时可忽略
   close(): Promise<void>;
@@ -180,9 +207,15 @@ export function createApp(config: AppConfig | string, options?: CreateAppOptions
 - 路由：
   - `GET /healthz` → 200 `{"status":"ok"}`。
 - `GET /v1/models`：当上游客户端提供 `listModels()`（真实 `UpstreamClient` 总是提供）时直接返回其结果——即上游 `{baseUrl}/models` 的合并去重列表，格式 `{object:"list", data:[...]}`，列表中的 id 是上游模型名，**不保证等于** YAML 的 `models[].name`；上游错误按 `UpstreamError` 统一 envelope 返回（429/502/503/504），不泄漏上游 body。仅当注入的 fake 没有 `listModels` 时回退到按 YAML 顺序返回静态配置模型（测试/嵌入兼容路径，不属于线上行为）。下游 Authorization 仍然忽略。
-  - `POST /v1/responses`：`body` 由 Fastify JSON parser 解析；非法 JSON → 400 `invalid_json`（在 error handler 中把 Fastify 的 `FST_ERR_CTP_INVALID_JSON_BODY`/parser 错误映射成统一 envelope）；`translateRequest(body)` → `plan`；`const opened = await upstream.open(plan)` **必须在开始向下游写任何响应字节前完成**，首字前错误走统一 JSON 错误响应。
-    - `plan.stream === true`：`reply.hijack()` + `reply.raw.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control":"no-cache", "X-Accel-Buffering":"no" })`；用 `Readable.from(<async generator，把每个 event 编成 `event: <type>\ndata: <JSON.stringify(event)>\n\n` 的 UTF-8 Buffer/字符串>)` 通过 `node:stream/promises` 的 `pipeline` 接到 `reply.raw`。客户端断开时 pipeline 会销毁 source，确保 `finally` 中 `await opened.close()`。生成器不要吞掉迭代器提前 return 的错误；上游异常由翻译器转成 `response.failed` 事件。编码不额外转义非 ASCII。
-    - `plan.stream === false`：`try { result = await collectResponse(plan, opened.chunks); } finally { await opened.close(); }`；`reply.send(result)`（200 JSON）。此路径所有错误都发生在发送前，由统一错误处理输出。
+  - `POST /v1/responses`：`body` 由 Fastify JSON parser 解析；非法 JSON → 400 `invalid_json`（在 error handler 中把 Fastify 的 `FST_ERR_CTP_INVALID_JSON_BODY`/parser 错误映射成统一 envelope）。随后：
+    - 若 `upstream.openNegotiated` 存在（真实 `UpstreamClient` 总是存在）：先做最小 envelope 校验——`model` 必须是非空字符串（否则 `GatewayError` 400 `invalid_request`，param `model`），若提供 `stream` 必须是 boolean（否则 400，param `stream`）；记一条 `responses.start` 日志（model/stream）后调用 `upstream.openNegotiated({model, stream, rawBody: body, makeChatPlan: () => protocolAdapters.translateRequest(body)})`。**不在 openNegotiated 之前调用 translateRequest**，因此 responses 渠道可以直通 Chat 不兼容的字段。
+    - 若 `upstream.openNegotiated` 不存在（仅注入的简单 fake）：保持旧路径 `translateRequest(body)` → 记 start 日志 → `upstream.open(plan)`，并把结果视为 `{kind:"chat", plan, stream}`。
+    - `openNegotiated` 的返回值决定下游处理；`kind === "chat"` 走下面 Chat 路径，`kind === "responses"` 走原始透传路径。`open`/`openNegotiated` **必须在下游开始写任何响应字节前完成**，首字前错误走统一 JSON 错误响应；渠道 id 用返回的 channel id（chat 用 stream.channel.id，responses 用 channel.id），并用 `onceAsync` 保证 `close()` 只调用一次。
+    - Chat + `stream === true`：`reply.hijack()` + `reply.raw.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control":"no-cache", "X-Accel-Buffering":"no" })`；用 `Readable.from(<async generator，把每个 event 编成 `event: <type>\ndata: <JSON.stringify(event)>\n\n` 的 UTF-8 Buffer/字符串>)` 通过 `node:stream/promises` 的 `pipeline` 接到 `reply.raw`。客户端断开时 pipeline 会销毁 source，确保 `finally` 中 `await opened.close()`。生成器不要吞掉迭代器提前 return 的错误；上游异常由翻译器转成 `response.failed` 事件。编码不额外转义非 ASCII。
+    - Chat + `stream === false`：`try { result = await collectResponse(plan, opened.chunks); } finally { await opened.close(); }`；`reply.send(result)`（200 JSON）。此路径所有错误都发生在发送前，由统一错误处理输出。
+    - Responses + `stream === true`：在 `openNegotiated` 已经取得首字节后，`reply.hijack()` + `raw.writeHead(opened.statusCode, {"Content-Type": opened.contentType ?? "text/event-stream; charset=utf-8", "Cache-Control":"no-cache", "X-Accel-Buffering":"no"})`；把原始 `opened.chunks` 归一为 Buffer 后经 `Readable.from` + `pipeline` 原样写入 `reply.raw`。不得添加 `event:`/`data:` 包装、解析或重写字节；上游发什么就透传什么。客户端断开时通过 `raw` 的 `close` 事件调用 `opened.close()`，`finally` 再次幂等关闭。成功结束记 `responses.complete`（带 channel id 与耗时）；流中断/空闲超时只终止下游连接并记 `responses.failed`（不向下游注入 `response.failed` 事件）。上游 JSON/SSE 自带的 `response.failed` 事件原样透传。
+    - Responses + `stream === false`：在发送前用 `for await` 收齐 `opened.chunks` 所有 Buffer（并 `finally` 关闭），然后 `reply.code(opened.statusCode).header("Content-Type", opened.contentType ?? "application/json").send(Buffer.concat(...))`；上游状态码/Content-Type/字节原样回传。收集中途失败（流中错误/空闲超时）尚未发送任何字节，走统一错误处理（`UpstreamError` 502/504 envelope）。
+  - 日志中 `model` 仍为下游请求模型名（不是 `upstream_model`），`channel` 为实际命中的渠道 id；透传的原始响应体/SSE 字节除用户已有内容外不得额外打印 token 日志。
   - 其它路径 404 可采用 Fastify 默认，或统一 envelope；不要影响已列端点。
 - 错误处理：`setErrorHandler` 对 `GatewayError` 输出 `exc.toBody()` 与 `statusCode`；Fastify JSON 解析/空 body/不支持 content-type 的错误映射为 400 统一 envelope（`invalid_json`/`invalid_request`，超 bodyLimit 为 413）；其它未预期错误记录 `app.log.error` 后返回 500 `{"error":{"message":"Internal server error.","type":"server_error","param":null,"code":"internal_error"}}`，不得泄漏堆栈/密钥。`/v1/responses` 流式开始后的错误不能变成 HTTP 错误。 
 - 日志：Fastify/pino 默认请求日志可保留（不记录请求体/头）；业务生命周期用 `app.log.info/warn` 记录 `model/stream/channel/elapsed_ms/error_code` 等，每次请求最多 start + 一次完成/失败日志；禁止记录 Authorization、apiKey、messages/prompt、完整上游错误体；不要每 token 打日志。`logger:false` 时应安静（测试）。
@@ -192,14 +225,14 @@ export function createApp(config: AppConfig | string, options?: CreateAppOptions
 
 ## 7. YAML 配置
 
-YAML 结构、字段、默认值、校验规则与 `config/config.example.yaml`、`src/config.ts` 一致。`server.api_keys` 可省略（示例不再包含），若旧配置仍保留则按 `{name,key}` 数组校验后加载、但不用于鉴权；models name 唯一；同模型 channel id 唯一、至少一个 enabled；`base_url` 以 http(s) 开头并带 host；priority≥0、weight≥1、三个超时>0；`extra_body` 不可覆盖受控字段；未知字段报错。字符串支持 `${VAR}` 并在加载时展开，缺失即 `ConfigError`。
+YAML 结构、字段、默认值、校验规则与 `config/config.example.yaml`、`src/config.ts` 一致。`server.api_keys` 可省略（示例不再包含），若旧配置仍保留则按 `{name,key}` 数组校验后加载、但不用于鉴权；models name 唯一；同模型 channel id 唯一、至少一个 enabled；`channels[].api_format` 可选值为 `chat`（默认）或 `responses`；`base_url` 以 http(s) 开头并带 host；priority≥0、weight≥1、三个超时>0；`extra_body` 不可覆盖受控字段；未知字段报错。字符串支持 `${VAR}` 并在加载时展开，缺失即 `ConfigError`。
 
 配置生效方式（热重载）：启动加载后持续监听同一 YAML 文件；保存有效配置后新请求自动生效（models、channels、logLevel 等），在途请求/流不中断；`server.host`/`server.port` 变更不重绑监听，需重启进程/容器；无效配置被拒绝并保留旧配置；删除文件视为读取失败并保留旧配置；重启始终可以完整应用包括端口在内的所有配置。
 
 ## 8. 测试与验收
 
 - 各实现者写好自己的单元测试并全部通过。测试不访问公网、不读真实 `~/.codex`、不依赖执行顺序；端口用临时/0。
-- 集成测试（`tests/helpers/**`、`tests/integration/**/*.test.ts`）：真实启动 Fastify 网关 + 本地 Node mock Chat SSE 上游（mock 额外提供 `GET /v1/models`，可按测试设置返回的模型 id 列表），覆盖端点、`/v1/models` 上游转接（多渠合并、去重、配置顺序、渠道鉴权头与下游 Authorization 忽略）、无鉴权/忽略任意 Authorization 与旧 `api_keys`、同步文本/usage、SSE 文本/reasoning/工具、function/custom/namespace 闭环、并行工具调用、优先级与首字前转移（成功/失败/不可转移 4xx/全部失败映射）、流中失败 `response.failed`、客户端断开清理、open 错误不开始 SSE、上游请求体不含 Codex 私有字段、热重载等行为。
+- 集成测试（`tests/helpers/**`、`tests/integration/**/*.test.ts`）：真实启动 Fastify 网关 + 本地 Node mock Chat SSE 上游（mock 额外提供 `GET /v1/models`，可按测试设置返回的模型 id 列表，并可配置 `responsesScenario` 提供 `POST /v1/responses` 的 JSON/SSE 响应），覆盖端点、`/v1/models` 上游转接（多渠合并、去重、配置顺序、渠道鉴权头与下游 Authorization 忽略）、无鉴权/忽略任意 Authorization 与旧 `api_keys`、同步文本/usage、SSE 文本/reasoning/工具、function/custom/namespace 闭环、并行工具调用、优先级与首字前转移（成功/失败/不可转移 4xx/全部失败映射）、流中失败 `response.failed`、客户端断开清理、open 错误不开始 SSE、上游请求体不含 Codex 私有字段、热重载等行为；以及 `tests/integration/responsesPassthrough.test.ts`：responses 渠道原始 SSE/JSON 字节透传、状态码/Content-Type 透传、仅映射 model、下游 Authorization 不转发、上游渠道鉴权、responses→chat 与 chat→responses 混合故障转移、Chat 不兼容请求经 responses 候选成功、全部 responses 渠道失败的错误 envelope 与不泄漏上游 body。
 - 热重载测试（`ts-api-runtime` 单测 + `ts-integration-tests` 集成）：以临时 YAML + 短轮询间隔（约 50ms）启动真实 `createApp`，修改文件后等待生效：models 列表/新渠道对新请求生效、请求时的 Authorization 头（含旧/新任意值或缺失）仍被忽略；非法 YAML 或校验失败时旧配置继续服务、修复后再次生效；已开始的长流在重载后继续完成；`app.close()` 后不再重载、无悬挂 watcher 句柄；重载失败/成功日志不含密钥。写入/等待需对文件系统时间戳粒度健壮（轮询等待条件而非固定 sleep）。
 - 真实 Codex E2E（`tests/e2e/**`）：运行方式 `npx tsx tests/e2e/runCodexE2e.ts --scenario text|function_tool|namespace_tool|mixed|custom_tool ...`；支持 `--gateway-url` 外部网关模式（Docker 用，mock 默认监听 0.0.0.0:18090，网关容器通过 `host.docker.internal:18090` 访问；默认错开网关的 18080）、`--codex-bin` 或 `CODEX_BIN` 查找、临时 `CODEX_HOME`（不碰真实 `~/.codex`）、无 Codex 时清晰 SKIP 并以 0 退出（Vitest 中自动 skip）、失败时保留诊断。`custom_tool` 场景在传入 `--model-catalog` 且模型目录使 Codex 发出 `custom` 工具（如 `exec`）时，mock 返回该工具调用、断言 Codex 执行后 `role=tool` 的消息 content 为纯文本，再返回最终文本；若 Codex 未提供 custom 工具则 SKIP。
 - 全量验证命令：`npm run typecheck`、`npm run build`、`npm test`（`CODEX_BIN` 可用时包含真实 Codex E2E）、`docker compose build/up`、真实 Codex Docker 外部模式与容器热重载验证。
